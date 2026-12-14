@@ -1,14 +1,33 @@
 {
   "name": "mskit-seedream",
-  "description": "Seedream 图像生成插件：内置基于 FastMCP 4 的 MCP 服务器，提供文生图、图生图、多图融合、组图生成、图层拆分、图片浏览、模型能力查询，以及对话内嵌配置界面（MCP App），并附带 mskit-seedream-image-generation 技能。",
+  "description": "Seedream 图像生成插件（纯 Node.js 实现）：内置 MCP 服务器提供文生图、图生图、多图融合、组图生成、图层拆分、图片浏览、模型能力查询与对话内嵌配置界面；另含 Qoder thread 类型的位图工作台（Konva.js），支持组图多标签浏览、多图层叠加、图层增删、按粒度取图、非破坏图层调整、画笔/图形/填充/渐变/文字落笔与图层内布尔运算（文字支持字体库与字号/字重/斜体/下划线/对齐/字距/行高/描边/阴影/旋转），新建图层为矢量 SVG（内存草稿 + Ctrl+S 落盘，参考图自动栅格化为 PNG），矢量层支持元素级编辑（elementId 定位单个图形，界面 A 箭头直接点选），以及画布裁切。附带两个技能：mskit-seedream-image-generation（生成与配置）、mskit-seedream-bitmap-workbench（工作台图层与保存）。",
+  "hooks": "./hooks/hooks.json",
   "author": {
     "name": "MS&Kit",
     "url": "https://github.com/claude-plugins-mskit/claude-plugins-mskit-seedream"
   },
-  "version": "4.4.1",
+  "version": "5.9.2",
   "icon": "./assets/icon.jpg",
   "repository": "https://github.com/claude-plugins-mskit/claude-plugins-mskit-seedream",
   "license": "MIT",
-  "keywords": ["seedream", "image-generation", "volcengine", "ark", "mcp"],
-  "skills": ["./skills/"]
+  "keywords": [
+    "ark",
+    "bitmap",
+    "bitmap-workbench",
+    "font",
+    "image-generation",
+    "konva",
+    "mcp",
+    "nodejs",
+    "save",
+    "seedream",
+    "svg",
+    "text",
+    "typography",
+    "vector",
+    "volcengine"
+  ],
+  "skills": [
+    "./skills/"
+  ]
 }

@@ -1,0 +1,738 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>SeedreamKit · 位图工作台</title>
+<style>
+  :root { color-scheme: dark; --blank:#252525; --panel:#303030; --bar:#323232; --edge:#1c1c1c; --line:#454545; --hover:#454545; --fg:#e3e3e3; --muted:#999; --accent:#8daeff; --selected:#3c4c67; --danger:#f28888; --shadow:0 5px 24px #0004; --sidebar:250px; --composer:104px; }
+  * { box-sizing:border-box; }
+  [hidden] { display:none !important; }
+  html,body { width:100%; height:100%; margin:0; }
+  body { background:var(--blank); color:var(--fg); overflow:hidden; font:12px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif; }
+  button,input,select,textarea { font:inherit; }
+  button { color:var(--fg); cursor:pointer; }
+  button:disabled { opacity:.3; cursor:default; }
+  button:focus-visible,[tabindex]:focus-visible { outline:1px solid var(--accent); outline-offset:-2px; }
+  button svg,.icon svg { width:16px; height:16px; fill:none; stroke:currentColor; stroke-width:1.5; stroke-linecap:round; stroke-linejoin:round; flex:none; }
+  .icon-button { width:28px; height:28px; border:0; background:transparent; display:grid; place-items:center; padding:0; border-radius:2px; }
+  .icon-button:hover { background:var(--hover); }
+  .divider { height:17px; width:1px; flex:none; background:var(--line); margin:0 5px; }
+  #topbar { position:absolute; inset:0 0 auto; height:44px; display:flex; align-items:center; gap:10px; padding:0 14px; background:#292929; border-bottom:1px solid var(--edge); }
+  .brand { display:flex; align-items:center; font-size:13px; font-weight:650; letter-spacing:.2px; white-space:nowrap; }
+  .top-label { color:var(--muted); font-size:11px; white-space:nowrap; }
+  .top-actions { display:flex; gap:6px; align-items:center; margin-left:auto; }
+  .text-button { display:flex; align-items:center; gap:6px; height:27px; padding:0 10px; border:1px solid #535353; border-radius:2px; background:#393939; white-space:nowrap; }
+  .text-button:hover { background:#484848; }
+  .text-button.primary { background:#e5e5e5; border-color:#e5e5e5; color:#222; }
+  .import-wrap { position:relative; display:flex; align-items:center; }
+  .import-wrap #import-images { border-radius:2px 0 0 2px; }
+  .import-caret { width:17px; height:27px; flex:none; display:grid; place-items:center; border:1px solid #535353; border-left:0; border-radius:0 2px 2px 0; background:#393939; color:#cfcfcf; cursor:pointer; padding:0; }
+  .import-caret:hover { background:#484848; }
+  .import-caret svg { width:9px; height:9px; fill:none; stroke:currentColor; stroke-width:1.5; stroke-linecap:round; }
+  #import-menu { position:absolute; top:calc(100% + 4px); right:0; z-index:70; min-width:196px; background:#2f2f2f; border:1px solid #1b1b1b; border-radius:5px; padding:4px; display:flex; flex-direction:column; gap:2px; box-shadow:0 10px 26px rgba(0,0,0,.5); }
+  #import-menu[hidden] { display:none; }
+  #import-menu button { display:flex; flex-direction:column; gap:2px; align-items:flex-start; width:100%; padding:6px 8px; border:0; border-radius:4px; background:transparent; color:#ddd; font-size:11px; text-align:left; cursor:pointer; }
+  #import-menu button:hover { background:#3d3d3d; color:#fff; }
+  #import-menu small { color:#8f9bb3; font-size:9px; }
+  #folder-open {max-width:155px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+  #folder-dialog {width:min(450px,92vw);padding:22px;color:#eee;background:#262626;border:1px solid #505050;box-shadow:0 16px 48px #0006}
+  #folder-dialog::backdrop {background:#111b}
+  #folder-dialog h2 {margin:0;font-size:17px;font-weight:600}
+  #folder-dialog p {font-size:12px;color:#bbb;line-height:1.7;margin:10px 0 16px}
+  #folder-dialog input {background:#181818;color:#eee;border:1px solid #555;padding:8px;width:100%;font-size:12px}
+  #folder-dialog footer {display:flex;align-items:center;gap:8px;margin-top:16px}
+  #folder-dialog button {height:31px;padding:0 12px;border:1px solid #555;background:#343434;color:#eee;cursor:pointer}
+  #folder-dialog button.primary {background:#47639d;border-color:#617fbe;color:white}
+  #folder-dialog button:disabled {opacity:.5}
+  #folder-error {display:block;color:#ffb39a;overflow-wrap:anywhere;margin-top:8px}
+  #folder-legacy {margin-right:auto}
+  #session-select { height:27px; max-width:190px; background:#252525; border:1px solid #555; border-radius:2px; color:var(--fg); padding:2px 6px; font-size:11px; }
+  #contextbar { position:absolute; top:44px; left:0; right:0; height:39px; background:var(--bar); border-bottom:1px solid var(--edge); display:flex; align-items:center; gap:8px; padding:0 12px; white-space:nowrap; overflow-x:auto; scrollbar-width:thin; }
+  #tool-label { color:#d2d2d2; font-size:11px; }
+  #hint { color:var(--muted); font-size:11px; overflow:hidden; text-overflow:ellipsis; }
+  .opt { background:transparent; border:1px solid #555; padding:3px 8px; border-radius:2px; font-size:11px; }
+  .opt[aria-pressed="true"] { color:var(--accent); border-color:var(--accent); background:#3e485a; }
+  #toolrail { position:absolute; left:0; top:83px; bottom:24px; width:42px; background:#303030; border-right:1px solid var(--edge); display:flex; align-items:center; flex-direction:column; padding-top:12px; gap:5px; overflow-y:auto; scrollbar-width:none; }
+  #toolrail::-webkit-scrollbar { display:none; }
+  .tool { width:32px; height:33px; border:1px solid transparent; border-radius:2px; background:transparent; display:grid; place-items:center; padding:0; color:#c4c4c4; flex:none; }
+  .tool svg { width:19px; height:19px; }
+  .tool:hover { background:#444; }
+  .tool[aria-pressed="true"] { background:#202020; border-color:#555; color:#fff; box-shadow:inset 2px 0 0 var(--accent); }
+  .rail-sep { height:1px; width:25px; background:var(--line); margin:7px 0; flex:none; }
+  /* 前景 / 背景色：钉在工具轨最下面，两块色块叠放（Photospace 习惯：前景在上、背景在下） */
+  .rail-colors { margin-top:auto; flex:none; width:100%; padding:10px 0 8px; display:flex; flex-direction:column; align-items:center; gap:4px; position:relative; }
+  .rail-colors::before { content:""; position:absolute; top:0; left:9px; right:9px; height:1px; background:var(--line); }
+  .swatch-stack { position:relative; width:32px; height:32px; }
+  .swatch { position:absolute; width:21px; height:21px; border:1px solid #0d0d0d; border-radius:2px; cursor:pointer; padding:0; box-shadow:0 0 0 1px #747474 inset; }
+  .swatch:hover { box-shadow:0 0 0 1px #b9b9b9 inset; }
+  #fg-color { left:0; top:0; z-index:2; }
+  #bg-color { right:0; bottom:0; z-index:1; }
+  .swatch-tools { display:flex; gap:3px; }
+  .swatch-mini { width:14px; height:14px; padding:0; border:0; background:transparent; color:#9a9a9a; cursor:pointer; display:grid; place-items:center; }
+  .swatch-mini svg { width:11px; height:11px; fill:none; stroke:currentColor; stroke-width:1.4; stroke-linecap:round; }
+  .swatch-mini:hover { color:#fff; }
+  #color-pop { position:fixed; z-index:80; width:198px; background:#2e2e2e; border:1px solid #151515; border-radius:5px; box-shadow:0 12px 30px #000a; padding:8px; display:flex; flex-direction:column; gap:7px; }
+  #color-pop[hidden] { display:none; }
+  .cp-head { display:flex; align-items:center; font-size:11px; color:#ddd; }
+  .cp-head button { margin-left:auto; width:16px; height:16px; padding:0; border:0; background:transparent; color:#9a9a9a; cursor:pointer; font-size:13px; line-height:1; }
+  .cp-head button:hover { color:#fff; }
+  .cp-body { display:flex; gap:6px; align-items:center; }
+  #cp-native { width:36px; height:26px; padding:0; border:1px solid #4d4d4d; background:#222; border-radius:2px; cursor:pointer; }
+  .cp-hex { display:flex; align-items:center; gap:2px; flex:1; height:26px; background:#232323; border:1px solid #4d4d4d; border-radius:2px; padding:0 6px; font-size:11px; color:#8f8f8f; }
+  .cp-hex input { flex:1; min-width:0; background:transparent; border:0; color:#e6e6e6; font-size:11px; outline:none; text-transform:uppercase; }
+  .cp-swatches { display:grid; grid-template-columns:repeat(8,1fr); gap:3px; }
+  .cp-swatches button { aspect-ratio:1; border:1px solid #111; border-radius:2px; padding:0; cursor:pointer; }
+  .cp-swatches button:hover { outline:1px solid #cfcfcf; }
+  .cp-foot { color:#7e8a9e; font-size:9px; line-height:1.45; }
+  #sidebar { position:absolute; left:42px; top:83px; bottom:24px; width:var(--sidebar); background:var(--panel); border-right:1px solid var(--edge); display:flex; flex-direction:column; }
+  .panel-heading { height:39px; flex:none; display:flex; align-items:center; padding:0 13px; gap:8px; border-bottom:1px solid var(--edge); }
+  .panel-heading strong { font-size:12px; font-weight:600; }
+  .count { margin-left:auto; color:var(--muted); font-size:10px; font-variant-numeric:tabular-nums; }
+  .panel-caption { height:28px; display:flex; align-items:center; justify-content:space-between; padding:0 12px; color:#858585; font-size:10px; border-bottom:1px solid #3b3b3b; }
+  #layer-file-tools {display:flex;gap:4px;padding:0 8px 5px}
+  #layer-file-tools button {flex:1}
+  #layers { flex:1; overflow:auto; min-height:90px; padding:5px 0; scrollbar-width:thin; }
+  .adj-row { display:flex;align-items:center;gap:6px;padding:5px 8px 5px 15px;border-left:3px solid transparent;background:#292929 }
+  .adj-row.active { background:var(--selected);border-color:var(--accent) }
+  .adj-row button { background:transparent;border:0;color:#ddd;padding:2px;cursor:pointer;font-size:11px }
+  .adj-row button:hover,.adj-row.active button:nth-child(2) { outline:1px solid var(--accent) }
+  .adj-row canvas { display:block;width:36px;height:26px;background:black }
+  .adj-row button:last-child { text-align:left;flex:1;min-width:0 }
+  .adj-row small { display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#aaa;margin-top:3px }
+  .layer-row { min-height:56px; display:flex; align-items:center; gap:7px; padding:5px 9px 5px 7px; border-left:3px solid transparent; cursor:pointer; position:relative; }
+  .layer-row:hover { background:#383838; }
+  .layer-row.selected { background:var(--selected); border-left-color:var(--accent); }
+  .layer-row.is-hidden .layer-thumb,.layer-row.is-hidden .layer-copy { opacity:.4; }
+  .layer-controls { display:flex; align-items:center; }
+  .layer-toggle { width:20px; height:25px; background:none; border:0; padding:0; display:grid; place-items:center; color:#aaa; }
+  .layer-toggle svg { width:13px; height:13px; }
+  .layer-toggle:hover { color:white; }
+  .layer-toggle.is-off { color:#707070; }
+  .layer-toggle.is-locked { color:#d4b77e; }
+  .layer-thumb { flex:none; width:36px; height:36px; border:1px solid #747474; background-color:#fff; background-image:conic-gradient(#ddd 25%,transparent 0 50%,#ddd 0 75%,transparent 0); background-size:8px 8px; display:grid; place-items:center; overflow:hidden; }
+  .layer-thumb img { width:100%; height:100%; object-fit:contain; display:block; }
+  .layer-copy { min-width:0; flex:1; }
+  .layer-rename {width:100%;min-width:0;background:#202020;color:var(--fg);border:1px solid var(--accent);padding:1px 3px;font-size:11px;outline:none}
+  .layer-name { font-size:11px; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }
+  .layer-type { color:#a1acbf; font-size:9px; letter-spacing:.4px; margin-top:1px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .layer-fx { display:flex; flex-wrap:wrap; gap:3px; margin:1px 0 2px; }
+  .layer-report {color:#f4cd88;font-size:10px;line-height:16px;white-space:normal}
+  .layer-report button {color:#bcd2ff;background:none;border:0;padding:0 4px;cursor:pointer}
+  .fx-chip { font-size:9px; line-height:1; padding:2px 4px; border-radius:2px; background:#3a4560; color:#c9d6f5; border:1px solid #4d5a78; white-space:nowrap; }
+  .layer-opacity { display:flex; align-items:center; gap:4px; margin-top:3px; }
+  .layer-thumb[draggable="true"],.layer-name[draggable="true"] { cursor:grab;user-select:none; }
+  .layer-opacity input { width:88px; min-width:0; height:18px; margin:0; cursor:ew-resize; touch-action:none; accent-color:var(--accent); }
+  .layer-opacity span { color:var(--muted); font-size:9px; font-variant-numeric:tabular-nums; }
+  .layer-dot { width:5px; height:5px; background:var(--accent); flex:none; }
+  .empty-layers { padding:42px 17px; text-align:center; color:var(--muted); font-size:11px; }
+  .empty-layers strong { display:block; color:#ccc; font-weight:500; margin-bottom:5px; }
+  .layer-actions { display:flex; align-items:center; justify-content:flex-end; padding:3px 7px; border-top:1px solid var(--edge); min-height:34px; gap:2px; }
+  .layer-actions .label { margin-right:auto; color:#858585; font-size:10px; padding-left:5px; }
+  .layer-actions .act { height:22px; padding:0 6px; border:1px solid #4d4d4d; border-radius:2px; background:#393939; color:#cfcfcf; font-size:10px; cursor:pointer; display:inline-flex; align-items:center; gap:3px; flex:none; }
+  .layer-actions .act:hover { background:#484848; color:#fff; }
+  .layer-actions .act[disabled] { opacity:.4; cursor:default; }
+  .layer-actions .act.danger:hover { background:#5a2a2a; border-color:#7a3a3a; color:#ffd9d9; }
+  .layer-actions .act svg { width:10px; height:10px; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; }
+  .notice { color:#f0c674; font-size:10px; padding:6px 12px; border-top:1px solid var(--edge); background:#3a3320; }
+  #editor { position:absolute; top:83px; left:calc(42px + var(--sidebar)); right:0; bottom:24px; display:flex; flex-direction:column; }
+  #studio {width:min(540px,95vw);max-height:85vh;overflow:auto;padding:16px;border:1px solid #565656;background:#292929;color:var(--fg);box-shadow:var(--shadow)}
+  #studio::backdrop {background:#0007}
+  #studio.adjust-dialog { margin:70px 12px auto auto;width:min(350px,90vw);max-height:calc(100vh - 95px) }
+  #studio.adjust-dialog::backdrop { background:transparent }
+  #studio.adjust-dialog input[type=range] { width:45%;accent-color:var(--accent) }
+  #studio.adjust-dialog output { width:42px;text-align:right }
+  #studio .mask-black::before,#studio .mask-white::before {content:"";display:inline-block;width:12px;height:12px;margin-right:6px;vertical-align:-2px;border:1px solid #999;background:#000}
+  #studio .mask-white::before {background:white}
+  #studio header,.studio-line {display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+  #studio header {justify-content:space-between;margin-bottom:12px}
+  .studio-line {padding:8px 0;border-bottom:1px solid var(--line)}
+  .studio-line span {flex:1;min-width:100px;overflow-wrap:anywhere}
+  #studio button,#studio input,#studio select {background:#353535;border:1px solid #555;padding:5px 9px;color:var(--fg);min-width:0}
+  #studio button:hover {border-color:var(--accent)}
+  #studio button.primary {background:var(--accent);color:#121923}
+  #studio input[type=range] {flex:1;accent-color:var(--accent)}
+  #studio h4 {margin:14px 0 4px;color:var(--accent)}
+  #studio small {color:#bbb}
+  #studio-error {color:#ffad98;margin-top:7px}
+  #fx-tools {display:flex;gap:5px;padding:5px 8px;background:#242424}
+  #fx-tools button {flex:1;padding:4px 1px;min-width:0}
+  #tab-strip {display:flex;flex:none;min-width:0;background:#202020}
+  #tab-strip > button {border:0;border-right:1px solid var(--edge);padding:0 12px;background:var(--bar);color:var(--fg);white-space:nowrap}
+  #tab-strip > button:hover,#projects button:hover {background:var(--hover)}
+  #projects {width:min(680px,94vw);max-height:86vh;background:var(--panel);color:var(--fg);border:1px solid #555;padding:16px;box-shadow:var(--shadow)}
+  #projects::backdrop {background:#0007}
+  #projects header,#projects form,.project-row {display:flex;align-items:center;gap:6px}
+  #projects header {justify-content:space-between;margin-bottom:14px}
+  .project-files {display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+  #project-progress:not(:empty) {margin-bottom:10px;color:var(--accent)}
+  #projects form {flex-wrap:wrap;padding-bottom:12px}
+  #projects input,#projects button {background:#242424;color:var(--fg);border:1px solid #515151;padding:5px 8px;min-width:0}
+  #projects input[type=number] {width:74px}
+  #projects button:disabled {opacity:.35}
+  #projects .project-name {flex:1;min-width:90px}
+  #projects .project-row {padding:7px 4px;border-top:1px solid var(--line);flex-wrap:wrap}
+  #projects .project-row.active {background:var(--selected)}
+  #projects small {color:#bbb;font-size:11px}
+  #projects h3 {margin:14px 0 5px;font-size:12px}
+  #projects #project-error {color:var(--danger)}
+  #projects #project-create {background:#8daeff;color:#151922}
+  #doc-tabs { flex:1; min-width:0; height:32px; flex:none; background:#202020; display:flex; align-items:stretch; border-bottom:1px solid #171717; overflow-x:auto; scrollbar-width:thin; }
+  #doc-tabs::-webkit-scrollbar { height:3px; }
+  .doc-tab { display:flex; align-items:stretch; flex:none; background:#353535; border-right:1px solid #171717; max-width:220px; }
+  .doc-tab:hover { background:#404040; }
+  .doc-tab.active { background:#3b3b3b; box-shadow:inset 0 2px 0 var(--accent); }
+  .doc-title { background:transparent; display:flex; align-items:center; gap:7px; padding:0 4px 0 13px; border:0; font-size:11px; white-space:nowrap; flex:0 1 auto; min-width:0; max-width:190px; color:inherit; cursor:pointer; text-align:left; }
+  .doc-tab.active .doc-title { color:#fff; }
+  .doc-title .tab-name { overflow:hidden; text-overflow:ellipsis; }
+  .doc-title .tab-kind { color:#9aa9c4; font-size:9px; flex:none; }
+  .tab-tag { width:15px; height:15px; flex:none; display:grid; place-items:center; background:#4a5a78; color:#dce8ff; border-radius:2px; font-size:10px; font-weight:700; }
+  .doc-tab.active .tab-tag { background:var(--accent); color:#1c1c1c; }
+  /* 未保存标记：内容还在内存里（矢量图层没落成 .svg），Ctrl+S 后消失 */
+  .tab-dirty { flex:none; color:#f0b429; font-size:14px; line-height:1; font-weight:700; margin-left:-3px; padding-right:2px; }
+  /* 关闭按钮：默认半透明，hover/选中时显形，避免标签栏过度噪杂 */
+  .tab-close { flex:none; width:18px; border:0; background:transparent; color:#9a9a9a; cursor:pointer; padding:0; display:grid; place-items:center; opacity:.5; transition:opacity .12s, color .12s; }  .tab-close svg { width:9px; height:9px; fill:none; stroke:currentColor; stroke-width:1.6; stroke-linecap:round; }
+  .doc-tab:hover .tab-close, .doc-tab.active .tab-close, .tab-close:focus-visible { opacity:1; }
+  .tab-close:hover { color:#fff; background:#4d4d4d; }
+  .doc-meta { color:#858585; font-size:10px; font-variant-numeric:tabular-nums; margin-left:auto; padding:0 12px; display:flex; align-items:center; white-space:nowrap; flex:none; }
+  #workspace { position:relative; flex:1; min-height:0; overflow:hidden; touch-action:none; user-select:none; background:#3a3a3a; cursor:grab; }
+  #workspace:active { cursor:grabbing; }
+  #workspace[data-mode="select"] { cursor:crosshair; }
+  #workspace[data-mode="pick"] { cursor:default; }
+  #workspace[data-mode="pan"] { cursor:grab; }
+  /* 深色标尺：仿 Qoder 编辑器，主/次刻度 + 蓝色原点标记，常驻显示 */
+  .ruler { position:absolute; background:#2b2b2b; z-index:3; pointer-events:none; }
+  #ruler-h { top:0; left:16px; width:calc(100% - 16px); height:20px; box-shadow:0 1px 0 #171717; }
+  #ruler-v { top:20px; left:0; width:16px; height:calc(100% - 20px); box-shadow:1px 0 0 #171717; }
+  #ruler-corner { position:absolute; top:0; left:0; width:16px; height:20px; background:#262626; z-index:4; border-right:1px solid #171717; border-bottom:1px solid #171717; }
+  #stage-host { position:absolute; top:20px; left:16px; right:0; bottom:0; }
+  #empty-state { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; flex-direction:column; gap:10px; color:#b6b6b6; font-size:12px; pointer-events:none; }
+  #empty-state strong { color:#ddd; font-size:13px; }
+  /* 底部对话框：仿 creativity 的 AI 编辑 composer，与 Qoder 会话通信 */
+  #composer { height:var(--composer); flex:none; padding:9px 14px 8px; background:#303030; border-top:1px solid #202020; display:flex; flex-direction:column; gap:6px; }
+  #composer.ai-target { border-top-color:#8daeff; box-shadow:inset 0 2px 0 #8daeff33; }
+  #composer.ai-target .composer-label { color:#b5c8ff; }
+  .composer-heading { display:flex; align-items:center; gap:8px; min-height:15px; }
+  .composer-label { color:#d5d5d5; font-size:10px; font-weight:600; letter-spacing:.4px; flex:none; }
+  #edit-target { color:#8f8f8f; font-size:10px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .composer-shortcut { margin-left:auto; color:#777; font-size:10px; white-space:nowrap; flex:none; }
+  /* 生图方式 / 结果形态 / 参考图选择都由 Agent 判断，对话框只负责把意图说清楚 */
+  .c-row { display:flex; gap:8px; align-items:stretch; flex:1; min-height:0; }
+  #prompt { flex:1; min-width:0; resize:none; background:#252525; color:var(--fg); border:1px solid #515151; border-radius:2px; padding:7px 10px; outline:none; font-size:11px; line-height:1.45; }
+  #prompt::placeholder { color:#777; }
+  #prompt:focus { border-color:#8daeff; }
+  #send { display:flex; align-items:center; gap:6px; padding:0 14px; border:1px solid #5b6b8c; background:#3f4a63; color:#eaf0ff; border-radius:2px; font-size:11px; white-space:nowrap; }
+  #send:hover { background:#4b5875; }
+  #send svg { width:14px; height:14px; }
+  .composer-footer { display:flex; align-items:center; gap:16px; min-width:0; font-size:10px; }
+  #send-status { color:#b5b5b5; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #sel-info { color:#9aa9c4; margin-left:auto; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:none; }
+  #statusbar { position:absolute; bottom:0; left:0; right:0; height:24px; background:#2b2b2b; border-top:1px solid #1b1b1b; display:flex; align-items:center; gap:12px; padding:0 12px; color:#8d8d8d; font-size:10px; }
+  .status-brand { width:calc(42px + var(--sidebar)); color:#aaa; }
+  #zoom-level { color:#ccc; background:none; border:0; padding:0 4px; width:47px; text-align:left; font-size:10px; }
+  .status-sep { height:11px; width:1px; background:#505050; }
+  #sync-status { margin-left:auto; display:flex; align-items:center; gap:6px; }
+  #sync-status::before { content:""; width:4px; height:4px; border-radius:50%; background:#8a8a8a; }
+  #sync-status.ready::before { background:#8eae94; }
+  /* 画布信息卡片：宽高可编辑 + 颜色模式/背景/模式/缩放/标签页/图层 + 应用尺寸 */
+  .canvas-heading { cursor:pointer; user-select:none; }
+  .ci-caret { width:13px; height:13px; fill:none; stroke:#8a8a8a; stroke-width:1.6; stroke-linecap:round; stroke-linejoin:round; transition:transform .15s; }
+  #canvas-heading[aria-expanded="false"] .ci-caret { transform:rotate(-90deg); }
+  #canvas-info { flex:none; padding:8px 12px 9px; border-bottom:1px solid #3b3b3b; display:flex; flex-direction:column; gap:7px; }
+  #canvas-info.collapsed { display:none; }
+  .ci-grid { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  .ci-field { display:flex; flex-direction:column; gap:3px; min-width:0; }
+  .ci-field span { color:#8d8d8d; font-size:10px; }
+  .ci-field input { width:100%; height:24px; background:#252525; border:1px solid #4d4d4d; border-radius:2px; color:var(--fg); font-size:11px; padding:0 7px; font-variant-numeric:tabular-nums; }
+  .ci-field input:focus { border-color:var(--accent); outline:none; }
+  .ci-field input.invalid { border-color:var(--danger); }
+  .ci-pairs { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  .ci-pair { display:flex; flex-direction:column; gap:1px; min-width:0; }
+  .ci-key { color:#8d8d8d; font-size:10px; }
+  .ci-pair b { font-weight:500; font-size:11px; color:#dcdcdc; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .ci-actions { display:flex; align-items:center; gap:8px; }
+  .ci-apply { height:24px; padding:0 10px; background:#393939; border:1px solid #535353; border-radius:2px; font-size:11px; }
+  .ci-apply:hover:not(:disabled) { background:#4a4a4a; }
+  .ci-sync { display:flex; align-items:center; gap:5px; color:#8f8f8f; font-size:10px; }
+  .ci-sync input { accent-color:var(--accent); margin:0; }
+  .ci-foot { display:flex; justify-content:space-between; gap:8px; color:#7d7d7d; font-size:10px; border-top:1px solid #3b3b3b; padding-top:6px; font-variant-numeric:tabular-nums; }
+  /* 裁剪：画布上的可拖拽裁剪框 + 顶部预设比例/尺寸条 */
+  #crop-bar { position:absolute; top:28px; left:50%; transform:translateX(-50%); z-index:6; display:flex; align-items:center; gap:6px; padding:5px 8px; background:#2a2a2aee; border:1px solid #4a4a4a; border-radius:3px; box-shadow:0 8px 24px #0008; white-space:nowrap; max-width:calc(100% - 20px); overflow-x:auto; scrollbar-width:none; }
+  #crop-bar::-webkit-scrollbar { display:none; }
+  .cb-label { color:#cfd8ff; font-size:10px; font-weight:600; letter-spacing:.4px; padding-right:1px; }
+  .cb-ratios { display:flex; gap:2px; }
+  .cb-opt { height:22px; padding:0 7px; background:transparent; border:1px solid #4d4d4d; border-radius:2px; font-size:10px; color:#c8c8c8; font-variant-numeric:tabular-nums; }
+  .cb-opt:hover { background:#3a3a3a; }
+  .cb-opt[aria-pressed="true"] { color:#cfdcff; border-color:var(--accent); background:#3a465c; }
+  .cb-sep { width:1px; height:16px; background:#4a4a4a; flex:none; }
+  .cb-size { display:flex; align-items:center; gap:4px; color:#8f8f8f; font-size:10px; }
+  #paint-bar { position:absolute; top:28px; left:50%; transform:translateX(-50%); z-index:6; display:flex; align-items:center; gap:6px; padding:5px 8px; background:#2a2a2aee; border:1px solid #4a4a4a; border-radius:3px; box-shadow:0 8px 24px #0008; white-space:nowrap; max-width:calc(100% - 20px); overflow-x:auto; scrollbar-width:none; }
+  #paint-bar::-webkit-scrollbar { display:none; }
+  #paint-bar[hidden] { display:none; }
+  .pb-group { display:flex; align-items:center; gap:6px; flex:none; }
+  .pb-group[hidden] { display:none; }
+  .pb-field { display:flex; align-items:center; gap:4px; color:#9a9a9a; font-size:10px; }
+  .pb-field input[type="number"] { width:48px; height:22px; background:#232323; border:1px solid #4d4d4d; border-radius:2px; color:#e0e0e0; font-size:10px; padding:0 4px; }
+  .pb-field input[type="range"] { width:56px; accent-color:var(--accent); }
+  .pb-field b { color:#cfcfcf; font-weight:600; min-width:22px; text-align:right; font-variant-numeric:tabular-nums; }
+  .pb-field select { height:22px; background:#232323; border:1px solid #4d4d4d; border-radius:2px; color:#dcdcdc; font-size:10px; padding:0 2px; }
+  .pb-check { display:flex; align-items:center; gap:3px; color:#9a9a9a; font-size:10px; }
+  .pb-check input { accent-color:var(--accent); }
+  .pb-read { color:#8f8f8f; font-size:10px; }
+  .pb-read b { color:#cfd8ff; font-weight:600; }
+  .cb-size select { height:22px; background:#232323; border:1px solid #4d4d4d; border-radius:2px; color:#dcdcdc; font-size:10px; padding:0 3px; }
+  .cb-dim { color:#b9c9ff; font-size:10px; font-variant-numeric:tabular-nums; min-width:78px; text-align:center; }
+  .cb-apply { height:22px; padding:0 9px; background:#3f4a63; border:1px solid #5b6b8c; border-radius:2px; color:#eaf0ff; font-size:10px; }
+  .cb-apply:hover { background:#4b5875; }
+  .cb-cancel { height:22px; padding:0 8px; background:transparent; border:1px solid #4d4d4d; border-radius:2px; color:#b9b9b9; font-size:10px; }
+  .cb-cancel:hover { background:#3a3a3a; }
+  /* 文字工具条：内容框 + 字体/字号/字重/样式/对齐 + 字距/行高/描边/透明/旋转 + 三色/阴影/布尔运算 */
+  #text-bar { position:absolute; top:28px; left:50%; transform:translateX(-50%); z-index:6; display:flex; flex-direction:column; gap:5px; padding:6px 8px; background:#2a2a2aee; border:1px solid #4a4a4a; border-radius:3px; box-shadow:0 8px 24px #0008; width:min(772px, calc(100% - 20px)); }
+  #text-bar[hidden] { display:none; }
+  .tb-main { display:flex; gap:8px; align-items:stretch; min-width:0; }
+  #tb-text { width:176px; flex:none; height:52px; resize:none; background:#232323; border:1px solid #4d4d4d; border-radius:2px; color:#efefef; font-size:11px; line-height:1.42; padding:5px 7px; outline:none; }
+  #tb-text:focus { border-color:var(--accent); }
+  .tb-controls { display:flex; flex-direction:column; justify-content:center; gap:5px; min-width:0; flex:1; }
+  .tb-line { display:flex; align-items:center; gap:6px; flex-wrap:wrap; min-width:0; }
+  #tb-font { height:22px; max-width:140px; background:#232323; border:1px solid #4d4d4d; border-radius:2px; color:#dcdcdc; font-size:10px; padding:0 2px; }
+  #tb-font optgroup { color:#8f9bb3; font-style:normal; font-size:10px; }
+  #tb-font option { color:#dcdcdc; background:#232323; }
+  #tb-weight { height:22px; background:#232323; border:1px solid #4d4d4d; border-radius:2px; color:#dcdcdc; font-size:10px; padding:0 2px; }
+  .tb-toggle { width:21px; height:21px; padding:0; border:1px solid #4d4d4d; border-radius:2px; background:transparent; color:#c8c8c8; font-size:11px; font-weight:600; }
+  .tb-toggle:hover { background:#3a3a3a; }
+  .tb-toggle[aria-pressed="true"] { color:#cfdcff; border-color:var(--accent); background:#3a465c; }
+  #tb-italic { font-family:Georgia,"Times New Roman",serif; font-style:italic; }
+  #tb-underline { text-decoration:underline; }
+  #tb-strike { text-decoration:line-through; }
+  .tb-foot { display:flex; align-items:center; gap:6px; flex-wrap:wrap; border-top:1px solid #3d3d3d; padding-top:5px; }
+  .tb-swatch { width:22px; height:22px; padding:0; border:1px solid #0d0d0d; border-radius:2px; box-shadow:0 0 0 1px #747474 inset; cursor:pointer; flex:none; }
+  .tb-swatch:hover { box-shadow:0 0 0 1px #c4c4c4 inset; }
+  .tb-state { margin-left:auto; color:#8f8f8f; font-size:9px; white-space:nowrap; }
+  .tb-state.warn { color:#f0c674; }
+  .tb-state.ok { color:#8eae94; }
+  #workspace[data-mode="text"] { cursor:text; }
+  /* 导出模态框 */
+  .modal-mask { position:fixed; inset:0; background:#000000a6; display:flex; align-items:center; justify-content:center; z-index:60; }
+  .modal { width:430px; max-width:calc(100vw - 28px); max-height:calc(100vh - 48px); background:#2e2e2e; border:1px solid #4a4a4a; border-radius:3px; box-shadow:0 18px 50px #0009; display:flex; flex-direction:column; }
+  .modal-head { height:40px; flex:none; display:flex; align-items:center; padding:0 8px 0 14px; border-bottom:1px solid #202020; }
+  .modal-head strong { font-size:12px; font-weight:600; }
+  .modal-head .icon-button { margin-left:auto; }
+  .modal-body { padding:14px; display:flex; flex-direction:column; gap:11px; overflow:auto; }
+  .field-row { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  .field { display:flex; flex-direction:column; gap:4px; font-size:10px; color:#909090; min-width:0; }
+  .field.wide { grid-column:1 / -1; }
+  .field > span b { color:#dcdcdc; font-weight:600; }
+  .field select,.field input[type="text"] { height:26px; background:#252525; border:1px solid #4d4d4d; border-radius:2px; color:var(--fg); font-size:11px; padding:0 7px; }
+  .field input[type="range"] { accent-color:var(--accent); height:22px; }
+  .field select:focus,.field input:focus { border-color:var(--accent); outline:none; }
+  .field.is-disabled { opacity:.4; }
+  fieldset.loc { border:1px solid #414141; border-radius:2px; padding:8px 10px; margin:0; display:flex; flex-direction:column; gap:6px; }
+  fieldset.loc legend { color:#909090; font-size:10px; padding:0 4px; }
+  .radio { display:flex; align-items:center; gap:6px; font-size:11px; color:#d0d0d0; }
+  .radio input { accent-color:var(--accent); margin:0; }
+  .radio small { color:#7d7d7d; font-size:10px; margin-left:auto; }
+  .hint-line { margin:0; color:#7d7d7d; font-size:10px; line-height:1.45; }
+  .export-summary { background:#262626; border:1px solid #3c3c3c; border-radius:2px; padding:7px 9px; color:#adadad; font-size:10px; font-variant-numeric:tabular-nums; }
+  .modal-foot { height:48px; flex:none; display:flex; align-items:center; justify-content:flex-end; gap:8px; padding:0 14px; border-top:1px solid #202020; background:#292929; }
+  /* 确认框：破坏性操作（压平等）用红字把后果说清楚 */
+  .confirm-text { margin:0; font-size:12px; line-height:1.75; color:#dcdcdc; white-space:pre-wrap; }
+  .confirm-warn { margin:0; display:flex; gap:7px; font-size:12px; line-height:1.7; color:#ffc2c2; background:#4d1f1f; border:1px solid #7d2c2c; border-left:3px solid #c94848; border-radius:2px; padding:8px 10px; }
+  .confirm-warn::before { content:"!"; flex:none; width:14px; height:14px; margin-top:2px; border-radius:50%; background:#c94848; color:#2a0f0f; font-size:10px; font-weight:700; display:flex; align-items:center; justify-content:center; }
+  .text-button.danger { background:#8f2f2f; border-color:#a53a3a; color:#fff; }
+  .text-button.danger:hover { background:#a13a3a; }
+  @media(max-width:820px) { :root { --sidebar:200px; } .top-label,.composer-shortcut { display:none; } }
+  @media(max-width:560px) { :root { --sidebar:150px; --composer:96px; } .status-brand,.doc-meta { display:none; } #session-select { max-width:110px; } #sel-info { display:none; } }
+
+  #stage-host.round-brush, #stage-host.round-brush * { cursor:none!important }
+  #brush-ring { position:fixed;pointer-events:none;z-index:9999;border-radius:50%;border:1px solid white;box-shadow:0 0 0 1px #111,inset 0 0 0 1px #111;box-sizing:border-box }
+  #paint-bar.masking .pb-field:has(input[type=range]) { display:none }
+  </style>
+</head>
+<body>
+<div id="topbar">
+  <div class="brand">SeedreamKit</div>
+  <span class="divider"></span><span class="top-label">位图工作台 · 浏览与分图叠加</span>
+  <div class="top-actions">
+    <button id="undo-edit" class="icon-button" title="撤销 (Ctrl+Z)" aria-label="撤销" disabled><svg viewBox="0 0 20 20"><path d="M7 6 3 10l4 4M3 10h9a5 5 0 0 1 0 10"/></svg></button>
+    <button id="redo-edit" class="icon-button" title="重做 (Ctrl+Shift+Z)" aria-label="重做" disabled><svg viewBox="0 0 20 20"><path d="m13 6 4 4-4 4M17 10H8a5 5 0 0 0 0 10"/></svg></button>
+    <span class="divider"></span>
+    <div class="import-wrap">
+      <button id="import-images" class="text-button" title="导入本地图片 (Ctrl+O)：默认从系统「下载」目录开始"><svg viewBox="0 0 20 20"><path d="M10 3v9m0 0 3-3m-3 3L7 9M4 14v3h12v-3"/></svg>导入图片</button>
+      <button id="import-menu-btn" class="import-caret" title="更多导入方式" aria-label="更多导入方式" aria-haspopup="menu" aria-expanded="false"><svg viewBox="0 0 10 10"><path d="M2 4l3 3 3-3"/></svg></button>
+      <div id="import-menu" role="menu" hidden>
+        <button role="menuitem" data-import="picker">选择图片…<small>默认「下载」目录，跨平台一致</small></button>
+        <button role="menuitem" data-import="downloads">从下载目录导入<small>服务器直读「下载」最新 12 张</small></button>
+      </div>
+    </div>
+    <button id="save-docs" class="text-button" title="保存当前标签页 (Ctrl+S)：把本页内存里的矢量图层落成 .svg，标签页上的 * 消失"><svg viewBox="0 0 20 20"><path d="M4 3h9l3 3v11H4z"/><path d="M7 3v5h6V3M7 14h6"/></svg>保存</button>
+    <button id="export-images" class="text-button primary" title="导出当前画布为 PNG (Shift+Ctrl+S)"><svg viewBox="0 0 20 20"><path d="M10 13V4m0 0L7 7m3-3 3 3M4 14v3h12v-3"/></svg>导出图片</button>
+    <input id="file-input" type="file" accept="image/*" multiple hidden>
+    <span class="divider"></span>
+    <button id="folder-open" class="text-button" title="打开项目文件夹">打开文件夹</button>
+    <select id="session-select" aria-label="切换会话" title="切换生成会话"></select>
+    <button id="refresh" class="icon-button" title="刷新图层" aria-label="刷新图层"><svg viewBox="0 0 20 20"><path d="M16 7a6 6 0 1 0 1 5M16 3v4h-4"/></svg></button>
+    <span class="divider"></span>
+    <button id="fit" class="icon-button" title="适合窗口 (Ctrl+0)" aria-label="适合窗口"><svg viewBox="0 0 20 20"><path d="M7 3H3v4m10-4h4v4M3 13v4h4m10-4v4h-4"/><rect x="6" y="6" width="8" height="8"/></svg></button>
+    <button id="actual" class="icon-button" title="实际大小 (Ctrl+1)" aria-label="实际大小"><svg viewBox="0 0 20 20"><path d="M4 4h5M4 4v5M16 16h-5m5 0v-5M4 4l4 4m8 8-4-4"/></svg></button>
+    <button id="zoom-in" class="icon-button" title="放大 (Ctrl+=)" aria-label="放大"><svg viewBox="0 0 20 20"><path d="M10 4v12M4 10h12"/></svg></button>
+    <button id="zoom-out" class="icon-button" title="缩小 (Ctrl+-)" aria-label="缩小"><svg viewBox="0 0 20 20"><path d="M4 10h12"/></svg></button>
+  </div>
+</div>
+<div id="contextbar">
+  <span id="tool-label">浏览模式</span><span class="divider"></span>
+  <button class="opt" id="checker-toggle" aria-pressed="false">透明棋盘</button>
+  <button class="opt" id="flatten-toggle" aria-pressed="false">仅显示当前层</button>
+  <button class="opt" id="clear-selection" aria-pressed="false">清除选区</button>
+  <span class="divider"></span>
+  <button class="opt" id="resize-canvas" title="只调整画布尺寸，图层大小不变">调整画布</button>
+  <button class="opt" id="merge-layers" title="合并可见图层为单图，可作为参考图">合并为单图</button>
+  <span class="divider"></span>
+  <span id="hint">滚轮缩放 · 空白处拖拽平移 · 点击图层选中 · C 裁剪</span>
+</div>
+<div id="toolrail" role="toolbar" aria-label="视图与选区工具">
+  <button id="select-tool" class="tool" aria-label="选择图层" title="选择图层" aria-pressed="true"><svg viewBox="0 0 24 24"><path d="m5 3 14 10-7 1-3 7Z"/></svg></button>
+  <button id="pan-tool" class="tool" aria-label="平移" title="平移" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M8 13V6a1.5 1.5 0 0 1 3 0v5-7a1.5 1.5 0 0 1 3 0v7-5a1.5 1.5 0 0 1 3 0v7-3a1.5 1.5 0 0 1 3 0v7c0 4-3 6-6 6h-1c-2 0-3-1-4-2l-5-6a1.5 1.5 0 0 1 2-2z"/></svg></button>
+  <button id="crop-tool" class="tool" aria-label="裁剪" title="裁剪（C）：拖出裁剪框，Enter 应用并同步画布尺寸"><svg viewBox="0 0 24 24"><path d="M6 2v14a2 2 0 0 0 2 2h14"/><path d="M2 6h14a2 2 0 0 1 2 2v14"/></svg></button>
+  <span class="rail-sep"></span>
+  <button class="tool" data-tool="pick" aria-label="对象选择" title="对象选择（A）：点画布里的图形直接选中它，拖动移动、方向键微移、Del 删除；选中后提要求会把图层与 elementId 一起发给 Agent" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M5 3.5v16.2l4.3-4.1 2.7 5.4 2.6-1.3-2.7-5.3 5.9-.6z"/></svg></button>
+  <button class="tool" data-tool="rect" aria-label="矩形选区" title="矩形选区（R）" aria-pressed="false"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" stroke-dasharray="3 3"/></svg></button>
+  <button class="tool" data-tool="poly" aria-label="多边形选区" title="多边形选区（P）" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="m4 17 3-12 13 4-4 11z"/><rect x="5.5" y="3.5" width="3" height="3" fill="currentColor" stroke="none"/><rect x="18.5" y="7.5" width="3" height="3" fill="currentColor" stroke="none"/></svg></button>
+  <button class="tool" data-tool="free" aria-label="手绘选区" title="手绘选区（Q）" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M7 17C0 14 4 3 11 5c5-6 14 3 8 9-1 4-9 8-12 3Zm0 0 1 5 3-4"/></svg></button>
+  <span class="rail-sep"></span>
+  <button class="tool" data-tool="brush" aria-label="画笔" title="画笔（B）：用前景色手绘，可对图层内已有像素做布尔运算（减去=橡皮）" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M14.5 4.5l5 5-8.5 8.5-4.5 1 1-4.5 7-10Z"/><path d="M4 20.5l3.5-3.5"/></svg></button>
+  <button class="tool" data-tool="text" aria-label="文字" title="文字（T）：点画布输入，字体库 / 字号 / 字重 / 斜体 / 下划线 / 删除线 / 对齐 / 字距 / 行高 / 描边 / 阴影 / 不透明度 / 旋转 / 布尔运算" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M4.5 4.5h15M12 4.5v15M8.5 19.5h7"/></svg></button>
+  <button class="tool" data-tool="shape" aria-label="图形" title="图形（U）：矩形/椭圆/直线，支持填充、边框与同图层布尔运算" aria-pressed="false"><svg viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="10.5" height="10.5"/><circle cx="15" cy="15" r="5.5"/></svg></button>
+  <button class="tool" data-tool="fill" aria-label="填充" title="填充（K）：用前景色填充相近色区域，容差可调" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M9 3.2 18.8 13 11 20.8 1.2 11Z"/><path d="M4.5 8.5 13 17"/><path d="M20.5 14.5c1.4 2 2 3.1 2 4.1a2 2 0 1 1-4 0c0-1 .6-2.1 2-4.1Z"/></svg></button>
+  <button class="tool" data-tool="gradient" aria-label="渐变" title="渐变（G）：从前景色拉到背景色，可设为前景→透明" aria-pressed="false"><svg viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="17" height="17"/><path d="M20.5 3.5v17h-17Z" fill="currentColor" stroke="none" opacity=".4"/><path d="M20.5 3.5 3.5 20.5" opacity=".55"/></svg></button>
+  <span class="rail-sep"></span>
+  <button id="up-tool" class="tool" aria-label="上移图层" title="上移图层：向顶层方向（Ctrl+]）"><svg viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></svg></button>
+  <button id="down-tool" class="tool" aria-label="下移图层" title="下移图层：向底层方向（Ctrl+[）"><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></button>
+  <div class="rail-colors" aria-label="前景色与背景色">
+    <div class="swatch-stack">
+      <button id="fg-color" class="swatch" aria-label="前景色" title="前景色：画笔 / 填充 / 图形填充 / 文字颜色 · 点击配置"></button>
+      <button id="bg-color" class="swatch" aria-label="背景色" title="背景色：图形边框 / 文字描边 / 渐变终点 · 点击配置"></button>
+    </div>
+    <div class="swatch-tools">
+      <button id="swap-colors" class="swatch-mini" aria-label="交换前景与背景色" title="交换前景 / 背景色（X）"><svg viewBox="0 0 12 12"><path d="M2 4.2h5.2V2.4L10 5 7.2 7.6V5.8H2z" fill="currentColor" stroke="none"/><path d="M10 8.2H4.8v-1.4L2 9.2l2.8 2.4v-1.4H10z" fill="currentColor" stroke="none"/></svg></button>
+      <button id="reset-colors" class="swatch-mini" aria-label="恢复默认黑白" title="恢复默认黑 / 白（D）"><svg viewBox="0 0 12 12"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1"/></svg></button>
+    </div>
+  </div>
+</div>
+<aside id="sidebar" aria-label="图层管理">
+  <div class="document-panel">
+    <div class="panel-heading canvas-heading" id="canvas-heading" role="button" tabindex="0" aria-expanded="true">
+      <strong>画布信息</strong><span class="count" id="ci-unit">像素</span>
+      <svg class="ci-caret" viewBox="0 0 20 20" aria-hidden="true"><path d="m6 8 4 4 4-4"/></svg>
+    </div>
+    <div id="canvas-info">
+      <div class="ci-grid">
+        <label class="ci-field"><span>宽度</span><input id="ci-w" type="number" min="1" max="8192" step="1" inputmode="numeric" aria-label="画布宽度"></label>
+        <label class="ci-field"><span>高度</span><input id="ci-h" type="number" min="1" max="8192" step="1" inputmode="numeric" aria-label="画布高度"></label>
+      </div>
+      <div class="ci-pairs">
+        <div class="ci-pair"><span class="ci-key">颜色模式</span><b id="ci-color">RGB · 8bit</b></div>
+        <div class="ci-pair"><span class="ci-key">背景</span><b id="ci-bg">透明</b></div>
+      </div>
+      <div class="ci-pairs">
+        <div class="ci-pair"><span class="ci-key">显示模式</span><b id="ci-mode">—</b></div>
+        <div class="ci-pair"><span class="ci-key">缩放</span><b id="ci-zoom">100%</b></div>
+      </div>
+      <div class="ci-pairs">
+        <div class="ci-pair"><span class="ci-key">标签页</span><b id="ci-tabs">—</b></div>
+        <div class="ci-pair"><span class="ci-key">图层</span><b id="ci-layers">—</b></div>
+      </div>
+      <div class="ci-actions">
+        <button id="apply-canvas" class="ci-apply" disabled>应用尺寸</button>
+        <label class="ci-sync" title="勾选后按新旧画布比例等比缩放图层像素与位置（真实改图）"><input type="checkbox" id="sync-layers"> 同步所有图层</label>
+      </div>
+      <div class="ci-foot"><span id="dim-label">—</span><span id="ci-mega">—</span></div>
+    </div>
+  </div>
+  <div class="panel-heading"><strong>图层管理</strong><span id="layer-count" class="count">0 个图层</span></div>
+  <div class="panel-caption"><span>可见 / 锁定 / 透明度</span><button id="inspect-layers" class="opt" title="检查透明像素、画布范围和图层遮挡">检查图层</button></div>
+  <div id="fx-tools"><button class="opt" id="fx-mask">蒙版</button><button class="opt" id="fx-adjust">＋ 调整层</button><button class="opt" id="fx-smart">智能对象</button></div>
+  <div id="layer-file-tools">
+    <button class="opt" id="layer-import" title="在本页顶层添加 PNG、JPEG 或 WebP，可多选">导入为图层</button>
+    <button class="opt" id="layer-raster" disabled title="按原尺寸转为 PNG，同时保留 SVG 源文件">栅格化 SVG</button>
+    <input type="file" id="layer-import-files" accept="image/png,image/jpeg,image/webp" multiple hidden>
+  </div>
+  <div id="layers" role="list" aria-label="图层列表"></div>
+  <div class="layer-actions">
+    <span class="label" id="layer-actions-label">新建 = 矢量 SVG（Ctrl+S 落盘）</span>
+    <button class="act" id="layer-add" title="在当前标签页加一个透明图层（叠在顶层）"><svg viewBox="0 0 12 12"><path d="M6 2v8M2 6h8"/></svg>新建</button>
+    <button class="act" id="layer-dup" title="复制选中图层（像素一并复制）"><svg viewBox="0 0 12 12"><rect x="2" y="2" width="6" height="6" rx="1"/><rect x="4" y="4" width="6" height="6" rx="1"/></svg>复制</button>
+    <button class="act danger" id="layer-del" title="删除选中图层（PNG 归档保留，可恢复）"><svg viewBox="0 0 12 12"><path d="M3 3l6 6M9 3l-6 6"/></svg>删除</button>
+  </div>
+  <div id="notice" class="notice" hidden></div>
+</aside>
+<main id="editor">
+  <div id="tab-strip">
+    <button id="library-open">项目库</button>
+    <button id="versions-open">历史版本</button>
+    <button id="manage-tabs" title="管理当前项目的标签页">标签页管理</button>
+    <div id="doc-tabs" role="tablist" aria-label="图片标签页"></div>
+    <button id="new-tab" title="新建子项目" aria-label="新建子项目">＋</button>
+  </div>
+  <dialog id="folder-dialog" aria-labelledby="folder-title">
+    <form id="folder-form">
+      <h2 id="folder-title">打开本地项目</h2>
+      <p>选择一个文件夹，打开其中的 seedream.project.json。首次使用会创建项目和 .seedream 数据目录。Agent 将使用同一个工作目录。</p>
+      <input id="folder-path" aria-label="项目文件夹绝对路径" placeholder="选择文件夹，或粘贴本地绝对路径" autocomplete="off">
+      <output id="folder-error" role="alert"></output>
+      <footer>
+        <button type="button" id="folder-legacy">旧会话</button>
+        <button type="button" id="folder-cancel">取消</button>
+        <button type="button" id="folder-browse">浏览…</button>
+        <button type="submit" class="primary">打开项目</button>
+      </footer>
+    </form>
+  </dialog>
+  <dialog id="studio" aria-labelledby="studio-title">
+    <header><strong id="studio-title"></strong><button id="studio-close">完成</button></header>
+    <div id="studio-body"></div><div id="studio-error" role="alert"></div>
+  </dialog>
+  <dialog id="projects" aria-labelledby="project-heading">
+    <header><strong id="project-heading">标签页管理</strong><button id="projects-close">完成</button></header>
+    <div class="project-files">
+      <button id="project-import">导入项目 JSON</button>
+      <button id="project-export">导出当前项目</button>
+      <input type="file" id="project-file" accept=".json,application/json" hidden>
+      <small>备份含图片与 SVG，修改后请重新导出。旧 images.json 仅用于连接本机原目录。</small>
+    </div>
+    <div id="project-progress" role="status"></div>
+    <form id="project-form">
+      <input class="project-name" id="project-name" placeholder="新项目名称" aria-label="项目名称" maxlength="80" required>
+      <input id="project-width" type="number" aria-label="宽度" required min="1" max="16384" value="1920"> ×
+      <input id="project-height" type="number" aria-label="高度" required min="1" max="16384" value="1080"> px
+      <button id="project-create">新建画布</button>
+    </form>
+    <div id="project-error" role="alert"></div>
+    <div id="project-list"></div>
+  </dialog>
+  <div id="workspace" class="checker" data-mode="browse">
+    <canvas id="ruler-h" class="ruler" aria-hidden="true"></canvas>
+    <canvas id="ruler-v" class="ruler" aria-hidden="true"></canvas>
+    <div id="ruler-corner" aria-hidden="true"></div>
+    <div id="brush-ring" hidden></div><div id="stage-host"></div>
+    <div id="paint-bar" hidden>
+      <span class="cb-label" id="pb-title">画笔</span>
+      <div class="pb-group" data-for="mask"><select id="mask-mode" aria-label="蒙版画笔"><option value="hide">黑笔 · 隐藏</option><option value="reveal">白笔 · 恢复</option></select><button id="mask-invert">反相</button><button id="mask-done">完成</button></div>
+      <div class="pb-group" data-for="brush">
+        <label class="pb-field">大小<input id="pb-brush-size" type="number" min="1" max="600" step="1" value="12" aria-label="笔刷大小"></label>
+        <label class="pb-field">硬度<input id="pb-brush-hard" type="range" min="0" max="100" step="5" value="100" aria-label="笔刷硬度"><b id="pb-brush-hard-v">100</b></label>
+        <label class="pb-field">透明<input id="pb-brush-alpha" type="range" min="5" max="100" step="5" value="100" aria-label="笔刷不透明度"><b id="pb-brush-alpha-v">100</b></label>
+      </div>
+      <div class="pb-group" data-for="shape">
+        <div class="cb-ratios" role="group" aria-label="图形类型">
+          <button class="cb-opt" data-shape="rect" aria-pressed="true" title="矩形">矩形</button>
+          <button class="cb-opt" data-shape="ellipse" aria-pressed="false" title="椭圆">椭圆</button>
+          <button class="cb-opt" data-shape="line" aria-pressed="false" title="直线">直线</button>
+        </div>
+        <span class="cb-sep"></span>
+        <button class="cb-opt" id="pb-fill-on" aria-pressed="true" title="用前景色填充内部">填充</button>
+        <button class="cb-opt" id="pb-stroke-on" aria-pressed="true" title="用背景色描边">边框</button>
+        <label class="pb-field">粗细<input id="pb-stroke-w" type="number" min="0" max="200" step="1" value="4" aria-label="边框粗细"></label>
+      </div>
+      <div class="pb-group" data-for="fill">
+        <label class="pb-field">容差<input id="pb-tol" type="range" min="0" max="100" step="2" value="24" aria-label="填充容差"><b id="pb-tol-v">24</b></label>
+        <label class="pb-check"><input type="checkbox" id="pb-contiguous" checked>仅连续区域</label>
+      </div>
+      <div class="pb-group" data-for="gradient">
+        <div class="cb-ratios" role="group" aria-label="渐变类型">
+          <button class="cb-opt" data-grad="linear" aria-pressed="true" title="线性渐变">线性</button>
+          <button class="cb-opt" data-grad="radial" aria-pressed="false" title="径向渐变">径向</button>
+        </div>
+        <label class="pb-check"><input type="checkbox" id="pb-grad-alpha">前景→透明</label>
+        <label class="pb-check"><input type="checkbox" id="pb-grad-atop">仅在有像素处</label>
+      </div>
+      <div class="pb-group" data-for="boolean">
+        <span class="cb-sep"></span>
+        <label class="pb-field">运算<select id="pb-bool" aria-label="与图层内已有像素的布尔运算" title="同一图层内的布尔运算：用新内容替换/挖空/求交/异或已有像素">
+          <option value="union">合并</option>
+          <option value="subtract">减去</option>
+          <option value="intersect">交叉</option>
+          <option value="xor">异或</option>
+        </select></label>
+      </div>
+      <span class="cb-sep"></span>
+      <span class="pb-read">图层 <b id="pb-layer">—</b></span>
+      <button class="cb-opt" id="pb-raster" hidden title="把这个矢量（SVG）图层按原尺寸栅格化成 PNG：之后就能用填充、布尔运算、裁剪；PNG 和 SVG 备份至原始图目录">转位图</button>
+      <button class="cb-opt" id="pb-undo" title="撤销上一笔（画笔/图形/填充/渐变）">撤销笔触</button>
+    </div>
+    <div id="text-bar" hidden>
+      <div class="tb-main">
+        <textarea id="tb-text" rows="3" spellcheck="false" aria-label="文字内容" placeholder="输入文字：Enter 换行 · Ctrl+Enter 落笔"></textarea>
+        <div class="tb-controls">
+          <div class="tb-line">
+            <select id="tb-font" aria-label="字体" title="字体库：系统字体 + 开源字体（SIL OFL，可商用）"></select>
+            <label class="pb-field">字号<input id="tb-size" type="number" min="4" max="800" step="1" value="64" aria-label="字号（像素）"></label>
+            <select id="tb-weight" aria-label="字重" title="字重">
+              <option value="300">细</option>
+              <option value="400" selected>常规</option>
+              <option value="500">中</option>
+              <option value="700">粗</option>
+              <option value="900">特粗</option>
+            </select>
+            <button class="tb-toggle" id="tb-bold" aria-pressed="false" aria-label="粗体" title="粗体（Ctrl+B）">B</button>
+            <button class="tb-toggle" id="tb-italic" aria-pressed="false" aria-label="斜体" title="斜体（Ctrl+I）">I</button>
+            <button class="tb-toggle" id="tb-underline" aria-pressed="false" aria-label="下划线" title="下划线（Ctrl+U）">U</button>
+            <button class="tb-toggle" id="tb-strike" aria-pressed="false" aria-label="删除线" title="删除线">S</button>
+            <span class="cb-sep"></span>
+            <span class="cb-ratios" role="group" aria-label="对齐">
+              <button class="cb-opt" data-align="left" aria-pressed="true" title="左对齐">左</button>
+              <button class="cb-opt" data-align="center" aria-pressed="false" title="居中">中</button>
+              <button class="cb-opt" data-align="right" aria-pressed="false" title="右对齐">右</button>
+            </span>
+          </div>
+          <div class="tb-line">
+            <label class="pb-field">字距<input id="tb-letter" type="number" min="-100" max="300" step="1" value="0" aria-label="字间距"></label>
+            <label class="pb-field">行高<input id="tb-line" type="number" min="0.6" max="3" step="0.05" value="1.35" aria-label="行高倍数"></label>
+            <label class="pb-field">描边<input id="tb-stroke-w" type="number" min="0" max="80" step="0.5" value="0" aria-label="描边粗细"></label>
+            <label class="pb-field">透明<input id="tb-opacity" type="range" min="5" max="100" step="5" value="100" aria-label="文字不透明度"><b id="tb-opacity-v">100</b></label>
+            <label class="pb-field">旋转<input id="tb-rotate" type="number" min="-180" max="180" step="1" value="0" aria-label="旋转角度"></label>
+          </div>
+        </div>
+      </div>
+      <div class="tb-foot">
+        <button class="tb-swatch" id="tb-fg" title="文字颜色（前景色）" aria-label="文字颜色"></button>
+        <button class="tb-swatch" id="tb-bg" title="描边颜色（背景色）" aria-label="描边颜色"></button>
+        <button class="tb-swatch" id="tb-shadow" title="阴影颜色" aria-label="阴影颜色"></button>
+        <label class="pb-check"><input type="checkbox" id="tb-shadow-on">阴影</label>
+        <label class="pb-field">模糊<input id="tb-shadow-blur" type="number" min="0" max="80" step="1" value="10" aria-label="阴影模糊"></label>
+        <label class="pb-field">偏移<input id="tb-shadow-dx" type="number" min="-80" max="80" step="1" value="0" aria-label="阴影水平偏移"><input id="tb-shadow-dy" type="number" min="-80" max="80" step="1" value="6" aria-label="阴影垂直偏移"></label>
+        <span class="cb-sep"></span>
+        <label class="pb-field">运算<select id="tb-bool" aria-label="与图层内已有像素的布尔运算" title="同一图层内的布尔运算：减去=把文字从该层挖空">
+          <option value="union">合并</option>
+          <option value="subtract">减去</option>
+          <option value="intersect">交叉</option>
+          <option value="xor">异或</option>
+        </select></label>
+        <button class="cb-opt" id="tb-new" title="新建一个文字框（也可在画布空白处点一下）">新建</button>
+        <button class="cb-opt" id="tb-del" title="删除当前文字框（未落笔时直接丢弃）">删除</button>
+        <button class="cb-opt" id="tb-undo" title="撤销上一笔落笔">撤销笔触</button>
+        <button class="cb-apply" id="tb-apply" title="把文字写进图层像素（Ctrl+Enter）">落笔 ⏎</button>
+        <span class="tb-state" id="tb-font-state">系统字体</span>
+      </div>
+    </div>
+    <div id="color-pop" hidden>
+      <div class="cp-head"><strong id="cp-title">前景色</strong><button id="cp-close" aria-label="关闭颜色面板">×</button></div>
+      <div class="cp-body">
+        <input type="color" id="cp-native" aria-label="取色器">
+        <label class="cp-hex"><span>#</span><input id="cp-hex" maxlength="8" spellcheck="false" aria-label="十六进制颜色值"></label>
+      </div>
+      <div class="cp-swatches" id="cp-swatches"></div>
+      <div class="cp-foot">前景色：画笔 · 填充 · 图形填充<br>背景色：图形边框 · 渐变终点</div>
+    </div>
+    <div id="crop-bar" hidden>
+      <span class="cb-label">裁剪</span>
+      <div class="cb-ratios" role="group" aria-label="裁剪比例">
+        <button class="cb-opt" data-ratio="free" aria-pressed="true" title="自由比例">自由</button>
+        <button class="cb-opt" data-ratio="1" aria-pressed="false" title="1:1 方形">1:1</button>
+        <button class="cb-opt" data-ratio="1.3333333" aria-pressed="false" title="4:3 横向">4:3</button>
+        <button class="cb-opt" data-ratio="0.75" aria-pressed="false" title="3:4 纵向">3:4</button>
+        <button class="cb-opt" data-ratio="1.7777778" aria-pressed="false" title="16:9 宽屏">16:9</button>
+        <button class="cb-opt" data-ratio="0.5625" aria-pressed="false" title="9:16 竖屏">9:16</button>
+        <button class="cb-opt" data-ratio="1.5" aria-pressed="false" title="3:2 摄影">3:2</button>
+        <button class="cb-opt" data-ratio="0.6666667" aria-pressed="false" title="2:3 摄影竖幅">2:3</button>
+      </div>
+      <span class="cb-sep"></span>
+      <label class="cb-size">尺寸<select id="crop-size" aria-label="裁剪目标尺寸">
+        <option value="">画布全幅</option>
+        <option value="512x512">512 × 512</option>
+        <option value="768x768">768 × 768</option>
+        <option value="1024x1024">1024 × 1024</option>
+        <option value="1024x1536">1024 × 1536</option>
+        <option value="1536x1024">1536 × 1024</option>
+        <option value="1080x1920">1080 × 1920</option>
+        <option value="1920x1080">1920 × 1080</option>
+      </select></label>
+      <span class="cb-dim" id="crop-dim">—</span>
+      <span class="cb-sep"></span>
+      <button id="crop-apply" class="cb-apply" title="应用裁剪并同步画布尺寸（Enter）">裁剪 ⏎</button>
+      <button id="crop-cancel" class="cb-cancel" title="退出裁剪（Esc）">取消</button>
+    </div>
+    <div id="empty-state" hidden><strong id="empty-title">当前会话没有可显示的图片</strong><span id="empty-hint">打开「项目库」继续编辑，或从「标签页管理」导入 JSON</span></div>
+  </div>
+  <div id="composer">
+    <div class="composer-heading"><span class="composer-label">AI 生图</span><span id="edit-target">选择图层或圈选区域后，在下方描述修改要求</span><span class="composer-shortcut">Enter 生成 · Shift+Enter 换行</span></div>
+    <div class="c-row"><textarea id="prompt" aria-label="生成提示词" placeholder="描述要生成或修改的内容，例如「把背景改成夜景」，圈选区域后仅修改选区内…"></textarea><button id="send"><svg viewBox="0 0 20 20"><path d="m10 3 1.8 5.2L17 10l-5.2 1.8L10 17l-1.8-5.2L3 10l5.2-1.8z"/></svg>生成</button></div>
+    <div class="composer-footer"><span id="send-status" role="status" aria-live="polite">就绪</span><span id="sel-info" role="status" aria-live="polite">未选择区域</span></div>
+  </div>
+</main>
+<div id="statusbar">
+  <span class="status-brand">SeedreamKit 位图空间</span>
+  <button id="zoom-level" title="点击恢复 100%">100%</button>
+  <span class="status-sep"></span>
+  <span id="status-dimensions">—</span>
+  <span id="sync-status">正在连接</span>
+</div>
+<div id="export-mask" class="modal-mask" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="export-title">
+    <div class="modal-head"><strong id="export-title">导出图片</strong>
+      <button id="export-close" class="icon-button" aria-label="关闭"><svg viewBox="0 0 20 20"><path d="m5 5 10 10M15 5 5 15"/></svg></button>
+    </div>
+    <div class="modal-body">
+      <div class="field-row">
+        <label class="field"><span>格式</span>
+          <select id="export-format">
+            <option value="png">PNG · 无损 / 支持透明</option>
+            <option value="jpeg">JPEG · 有损 / 体积小</option>
+            <option value="webp">WebP · 现代压缩</option>
+          </select>
+        </label>
+        <label class="field" id="quality-field"><span>质量 <b id="quality-value">92</b></span>
+          <input id="export-quality" type="range" min="40" max="100" step="1" value="92">
+        </label>
+      </div>
+      <div class="field-row">
+        <label class="field"><span>倍率</span>
+          <select id="export-scale">
+            <option value="1">1× · 画布原尺寸</option>
+            <option value="2">2× · 高清</option>
+            <option value="0.5">0.5× · 轻量</option>
+          </select>
+        </label>
+        <label class="field"><span>背景</span>
+          <select id="export-bg">
+            <option value="transparent">透明</option>
+            <option value="white">白色</option>
+            <option value="black">黑色</option>
+            <option value="custom">自定义颜色</option>
+          </select>
+        </label>
+      </div>
+      <div class="field-row" id="bg-color-row" hidden>
+        <label class="field wide"><span>自定义背景</span><input id="export-bg-color" type="color" value="#ffffff" style="height:26px;padding:2px 4px;"></label>
+      </div>
+      <label class="field wide"><span>文件名</span><input id="export-name" type="text" spellcheck="false"></label>
+      <fieldset class="loc">
+        <legend>存储位置</legend>
+        <label class="radio"><input type="radio" name="export-loc" value="download" checked> 浏览器下载目录<small>受浏览器设置控制</small></label>
+        <label class="radio"><input type="radio" name="export-loc" value="picker"> 选择保存位置…<small id="export-picked">未选择</small></label>
+        <p class="hint-line" id="export-loc-hint">「选择保存位置」需要 Chrome / Edge 等支持文件系统访问的浏览器；不可用时自动回退到下载目录。</p>
+      </fieldset>
+      <div class="export-summary" id="export-summary">—</div>
+    </div>
+    <div class="modal-foot">
+      <button id="export-cancel" class="text-button">取消</button>
+      <button id="export-confirm" class="text-button primary">导出</button>
+    </div>
+  </div>
+</div>
+<div id="confirm-mask" class="modal-mask" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title" style="width:410px">
+    <div class="modal-head"><strong id="confirm-title">确认</strong></div>
+    <div class="modal-body">
+      <p id="confirm-text" class="confirm-text"></p>
+      <p id="confirm-warn" class="confirm-warn" hidden></p>
+    </div>
+    <div class="modal-foot">
+      <button id="confirm-cancel" class="text-button">取消</button>
+      <button id="confirm-ok" class="text-button danger">确定</button>
+    </div>
+  </div>
+</div>
+<script>/*__KONVA__*/</script>
+<script>/*__APP_JS__*/</script>
+</body>
+</html>

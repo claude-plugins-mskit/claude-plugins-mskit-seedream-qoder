@@ -1,0 +1,35 @@
+{
+  "name": "mskit-mcp-seedream-node",
+  "version": "4.4.1",
+  "description": "Seedream 图像生成 MCP 服务器（Node.js 版）：文生图 / 图生图 / 多图融合 / 组图生成 / 图层拆分 / 图片浏览 / 模型能力查询 / 内嵌配置界面",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "mskit-mcp-seedream-node": "../scripts/mskit-mcp-seedream.js"
+  },
+  "scripts": {
+    "build": "vite build",
+    "build:modules": "tsc -p tsconfig.json --outDir dist-modules",
+    "dev": "tsx src/main.ts",
+    "start": "node ../scripts/mskit-mcp-seedream.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node scripts/smoke-test.mjs && node scripts/integration-test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/core": "2.5.0",
+    "@modelcontextprotocol/ext-apps": "2.0.4",
+    "@modelcontextprotocol/server": "2.5.0",
+    "dotenv": "^16.4.5",
+    "sharp": "^0.34.0",
+    "zod": "^4.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0",
+    "vite": "^8.4.2"
+  }
+}

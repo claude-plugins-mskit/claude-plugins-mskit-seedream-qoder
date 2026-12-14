@@ -1,31 +1,16 @@
-# ── Python 运行与编译产物 ──────────────────────────────
-__pycache__/
-*.py[cod]
-*$py.class
-*.egg-info/
-.eggs/
-
-# ── 虚拟环境（uv 使用 scripts/.venv） ────────────────────
+# ── 依赖与构建产物（node-server 需先 npm install && npm run build） ──
+node_modules/
+dist/
+dist-modules/
+build/
+lib/
+libs/
+vendor/
 .venv/
 venv/
-
-# ── 构建产物（uv build / wheel / 打包） ──────────────────
-dist/
-build/
-*.whl
-*.tar.gz
-*.zip
-
-# ── 测试与静态检查缓存 ──────────────────────────────────
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.hypothesis/
-.tox/
-.nox/
-.coverage
-.coverage.*
-htmlcov/
+__pycache__/
+*.py[cod]
+*.log
 
 # ── 本地配置、密钥与运行期数据 ──────────────────────────
 # 真正的用户配置在 ~/.mskit/.env，这里只防项目内误放
@@ -34,9 +19,9 @@ htmlcov/
 !.env.example
 .mskit/
 logs/
-*.log
-# claude plugin validate 生成的临时虚拟环境
 .plugin-data/
+releases/
+*.zip
 
 # ── 系统与编辑器个人配置 ────────────────────────────────
 .DS_Store

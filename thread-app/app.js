@@ -1,0 +1,5453 @@
+/* SeedreamKit 位图工作台 —— MCP Apps 2026-01-26 页面侧（Konva.js）
+ *
+ *  - 组图（sequence）：每张独立 PNG 一个标签页
+ *  - 分层图（layer-stack）：一个标签页内按生成顺序像素级叠加，图层数恒等于 PNG 数
+ *  - 底部对话框：每次生成都自动投递到 Agent 会话（选区坐标 + 操作图层 PNG + 提示词）
+ *  - 选区工具：矩形 / 多边形 / 手绘；裁剪工具在第一组末尾，按选区裁画布与图层
+ *  - 固定画布：画布尺寸由标签页决定且不可移动；图层可在画布内拖动，超出部分裁剪不显示
+ *  - 箭头=选择/拖动图层，抓手=任意位置拖动画布视图；深色标尺常驻，随缩放平移联动
+ *  - 图层面板自顶向下排列（最上层在最前），上移/下移与画面叠放方向一致
+ */
+(() => {
+  "use strict";
+
+  const PROTOCOL_VERSION = "2026-01-26";
+  const $ = (id) => document.getElementById(id);
+  let nextId = 0;
+  const pending = new Map();
+  let queue = Promise.resolve();
+  let hostCapabilities = {};
+  let sessionHash = null;
+  let hostReady = false;
+  let disposed = false;
+  let standalone = false;
+  let state = null;
+  let pollTimer = null;
+
+  // ---- 宿主桥接 ----
+  window.addEventListener("message", onMessage);
+
+  function post(msg, force = false) {
+    if (disposed && !force) return;
+    window.parent.postMessage(msg, "*");
+  }
+
+  function send(method, params = {}, timeout = 9000) {
+    const id = ++nextId;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { pending.delete(id); reject(new Error(`请求超时：${method}`)); }, timeout);
+      pending.set(id, { resolve: (r) => { clearTimeout(timer); resolve(r); }, reject: (e) => { clearTimeout(timer); reject(e); }, timer });
+      post({ jsonrpc: "2.0", id, method, params });
+    });
+  }
+
+  function request(method, params = {}, timeout = 9000) {
+    const run = () => send(method, params, timeout);
+    const p = queue.then(run, run);
+    queue = p.catch(() => {});
+    return p;
+  }
+
+  async function rpcTool(name, args = {}) {
+    const r = await request("tools/call", { name, arguments: args });
+    if (r?.isError) throw new Error(r.content?.map(c => c.text).join("\n") || name + " 失败");
+    return r;
+  }
+
+  async function loadPixels(s) {
+    if (!s?.layers || s.pixelsLoaded !== false) return;
+    const prior = state && state.sessionHash === s.sessionHash ? state.layers : [];
+    const visible = new Set(s.documents?.find(d => d.id === s.activeDocumentId)?.layerIndexes || []);
+    const pending = s.layers.filter(l => visible.has(l.index));
+    async function worker() {
+      while (pending.length && !disposed) {
+        const l = pending.shift();
+        if (l.svg) {
+          l.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(l.svg);
+          continue;
+        }
+        if (!l.stamp) continue;
+        const cached = prior.find(p => p.index === l.index && p.fileName === l.fileName && p.stamp === l.stamp);
+        if (cached?.src) { l.src = cached.src; continue; }
+        try {
+          const parts = [];
+          let offset = 0;
+          do {
+            if (disposed) return;
+            const { structuredContent: chunk } = await rpcTool("read_bitmap_chunk", {
+              sessionHash: s.sessionHash, index: l.index, stamp: l.stamp, offset
+            });
+            parts.push(chunk.data);
+            offset = chunk.next;
+          } while (offset != null);
+          l.src = "data:" + l.mime + ";base64," + parts.join("");
+        } catch (error) {
+          (s.warnings ||= []).push(l.fileName + " 加载失败：" + error.message);
+          l.stamp = null; // retry on next poll
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: 4 }, worker));
+    s.pixelsLoaded = true;
+  }
+
+  async function callTool(name, args = {}) {
+    const r = await rpcTool(name, { ...(sessionHash ? { sessionHash } : {}), ...args });
+    if (state && r.structuredContent?.history && r.structuredContent.sessionHash===sessionHash) {
+      state.history=r.structuredContent.history; updateHistoryButtons();
+    }
+    await loadPixels(r.structuredContent);
+    return r;
+  }
+
+  function onMessage(e) {
+    if (e.source !== window.parent) return;
+    const m = e.data;
+    if (!m || typeof m !== "object" || m.jsonrpc !== "2.0") return;
+    if (m.id !== undefined && m.method === "ui/resource-teardown") {
+      cleanup();
+      post({ jsonrpc: "2.0", id: m.id, result: {} }, true);
+      return;
+    }
+    if (m.id !== undefined && pending.has(m.id)) {
+      const p = pending.get(m.id);
+      pending.delete(m.id);
+      if (m.error) p.reject(new Error(m.error?.message || `宿主错误：${m.error?.code ?? ""}`));
+      else p.resolve(m.result);
+      return;
+    }
+    if (m.method) handleNotification(m.method, m.params || {});
+  }
+
+  function handleNotification(method, params) {
+    switch (method) {
+      case "ui/notifications/tool-result": {
+        if (params?.isError) break;
+        const sc = params?.structuredContent;
+        if (!sc) break;
+        // 生图回执只带文档模型结构（像素已落盘、在模型里）：按模型重新加载，不用回执里的图层。
+        if (sc.generation) {
+          const g = sc.generation;
+          const n = g.replaced ? 1 : (g.created?.length || 0);
+          setSendStatus(g.replaced ? "已落盘并替换图层，正在从文档模型加载…" : `已落盘 ${n} 张，正在从文档模型加载…`);
+          refresh()
+            .then(() => setSendStatus(g.replaced ? "已落盘 · 图层已更新" : `已落盘 · 新建 ${n} 个标签页`))
+            .catch(() => setSendStatus("图片已落盘，加载失败，点刷新重试"));
+          break;
+        }
+        if (sc.layers && sc.pixelsLoaded === false) refresh().catch(e => setSendStatus(e.message));
+        else if (sc.layers) applyState(sc);
+        break;
+      }
+      case "ui/notifications/host-context-changed":
+        if (params?.theme === "light" || params?.theme === "dark") document.documentElement.dataset.theme = params.theme;
+        break;
+      default: break;
+    }
+  }
+
+  function cleanup() {
+    disposed = true;
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = null;
+    window.removeEventListener("message", onMessage);
+    for (const [, p] of pending) { clearTimeout(p.timer); p.reject(new Error("页面实例已关闭")); }
+    pending.clear();
+    if (stage) stage.destroy();
+    stage = null; imageLayer = null; uiLayer = null; cropGroup = null; cropDrag = null;
+  }
+
+  const folderDialog=$("folder-dialog");
+  let folderBusy=false;
+  function renderFolderState(s){
+    $("folder-open").hidden=standalone;
+    if(standalone)return;
+    $("session-select").hidden=s.workspaceMode!=="legacy";
+    const button=$("folder-open");
+    button.textContent=s.workingDirectory?"▤ "+s.workingDirectory.split(/[\\/]/).pop():"打开文件夹";
+    button.title=s.workingDirectory||"打开项目文件夹";
+    $("empty-title").textContent=s.requiresFolder?"尚未打开本地项目":"当前没有可显示的图片";
+    $("empty-hint").textContent=s.requiresFolder
+      ?(s.folderError?"原项目不可用，可从顶部「打开文件夹」重新指定路径":"需要时点击顶部「打开文件夹」新建或打开项目")
+      :"打开「项目库」继续编辑，或从「标签页管理」导入 JSON";
+
+  }
+  function showFolder(error=""){
+    $("folder-error").textContent=error;
+    $("folder-cancel").hidden=false;
+    if(!folderDialog.open){
+      $("folder-path").value=state?.workingDirectory||"";
+      folderDialog.showModal();
+    }
+  }
+  folderDialog.oncancel=e=>{if(folderBusy)e.preventDefault();};
+  $("folder-open").onclick=()=>showFolder(state?.folderError);
+  $("folder-cancel").onclick=()=>folderDialog.close();
+  async function folderAction(action){
+    if(folderBusy)return;
+    folderBusy=true;
+    ++refreshId;refreshing=false;
+    $("folder-error").textContent="";
+    for(const el of $("folder-form").elements)el.disabled=true;
+    try{
+      if(action==="browse"){
+        const r=await request("tools/call",{name:"pick_bitmap_folder",arguments:{}},120000);
+        if(r?.isError)throw Error(r.content?.[0]?.text||"无法打开文件夹选择器");
+        if(!r?.structuredContent?.directory)return;
+        $("folder-path").value=r.structuredContent.directory;
+        action="open";
+      }
+      const directory=$("folder-path").value.trim().replace(/^"|"$/g,"");
+      if(action==="open"&&!directory)throw Error("请选择文件夹或填写完整路径");
+      if(text.items.length)await bakeTexts({reason:"save"});
+      if(tool)setTool(null);
+      const r=await rpcTool("bitmap_workspace",action==="open"?{action,directory}:{action});
+      const s=r.structuredContent;
+      await loadPixels(s);
+      applyState(s);
+      folderDialog.close();
+      setSendStatus(s.created?"已创建本地项目":s.workingDirectory?"已打开 "+s.workingDirectory:"已返回旧会话");
+    }catch(e){$("folder-error").textContent=e.message;}
+    finally{folderBusy=false;for(const el of $("folder-form").elements)el.disabled=false;}
+  }
+  $("folder-browse").onclick=()=>folderAction("browse");
+  $("folder-legacy").onclick=()=>folderAction("legacy");
+  $("folder-form").onsubmit=e=>{e.preventDefault();folderAction("open");};
+
+  async function boot() {
+    // 独立预览模式：宿主预置 window.__BITMAP_PREVIEW_STATE__ 时直接渲染，跳过桥接。
+    if (window.__BITMAP_PREVIEW_STATE__) {
+      standalone = true;
+      hostReady = false;
+      applyState(window.__BITMAP_PREVIEW_STATE__);
+      $("sync-status").textContent = "独立预览";
+      $("sync-status").classList.add("ready");
+      setTimeout(() => fitView(), 160);
+      return;
+    }
+    try {
+      const r = await request("ui/initialize", {
+        protocolVersion: PROTOCOL_VERSION,
+        appInfo: { name: "SeedreamKit Bitmap", version: "1.0.0" },
+        clientInfo: { name: "SeedreamKit Bitmap", version: "1.0.0" },
+        appCapabilities: { availableDisplayModes: ["fullscreen"] },
+        capabilities: {},
+      });
+      hostCapabilities = r?.hostCapabilities || {};
+      post({ jsonrpc: "2.0", method: "ui/notifications/initialized" });
+      hostReady = true;
+      $("sync-status").textContent = "实时连接";
+      $("sync-status").classList.add("ready");
+      await refresh().catch(e => setSendStatus("读取工作台失败：" + e.message));
+      startPoll();
+    } catch (e) {
+      $("sync-status").textContent = "连接未完成";
+      setSendStatus(`无法连接宿主：${e.message}`);
+      enableStandalone();
+    }
+  }
+
+  let refreshing = false;
+  let refreshId = 0;
+  async function refresh(poll = false) {
+    if (layerEditor && !layerEditor.isConnected) layerEditor = null;
+    if(folderBusy)return;
+    if (poll && ($("layers").querySelector(".layer-opacity input:active") || opacityWrites || $("studio").open || refreshing || layerDrag || projects.open || layerEditor)) return;
+    const id = ++refreshId;
+    refreshing = true;
+    try {
+      // Follow the shared selection, including changes made by another client.
+      const s = (await rpcTool("get_bitmap_state")).structuredContent;
+      if (!s?.layers || id !== refreshId) return;
+      if (poll && s.folderError===state?.folderError && s.workingDirectory===state?.workingDirectory && s.workspaceMode===state?.workspaceMode && s.revision === state?.revision && s.sessionHash === state?.sessionHash &&
+          s.activeDocumentId === state?.activeDocumentId &&
+          JSON.stringify(s.documents) === JSON.stringify(state.documents) &&
+          JSON.stringify(s.archivedDocuments) === JSON.stringify(state.archivedDocuments) && s.layers.length === state.layers.length &&
+          s.layers.every((l, i) => l.name === state.layers[i].name && l.stamp === state.layers[i].stamp && l.index === state.layers[i].index)) return;
+      await loadPixels(s);
+      if (id === refreshId && !disposed) applyState(s);
+    } finally { if (id === refreshId) refreshing = false; }
+  }
+
+  function startPoll() {
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = setInterval(() => {
+      if (!disposed && !sending) refresh(true).catch(() => {});
+    }, 3000);
+  }
+
+  async function refreshFromCall() { await refresh(); }
+
+  // ---- 文档（标签页）与图层选择 ----
+  let activeDocId = null;
+  let selectedIndex = null;   // images.json 原始下标，重排不影响
+  let tool = null;            // null | pan | rect | poly | free
+  let flatten = false;
+  let checker = true;
+  let sending = false;
+  // 独立预览没有宿主历史栈，用本地快照实现撤销/重做（只含可编辑视图状态）。
+  let localHistory = { past: [], future: [] };
+
+  function currentDoc() {
+    const docs = state?.documents || [];
+    return docs.find((d) => d.id === activeDocId) || docs[0] || null;
+  }
+  function findLayer(index) { return (state?.layers || []).find((l) => l.index === index) || null; }
+  function docLayers() {
+    const d = currentDoc();
+    if (!d) return [];
+    return (d.layerIndexes || []).map(findLayer).filter(Boolean);
+  }
+
+  // ---- Konva 画布 ----
+  let stage = null;
+  let imageLayer = null;
+  let uiLayer = null;
+  let canvasGroup = null;     // 固定画布：clip 到画布尺寸，画布外内容不显示
+  let surfaceLayer=null;
+  let canvasSurface = null;   // 画布底纹（棋盘 / 纯色）
+  let canvasFrame = null;     // 画布边界
+  let checkerPattern = null;
+  let transformer = null;
+  let layerNodes = new Map();  // index -> Konva.Image
+  let selectionNode = null;
+  let drag = null;             // 抓手 / 空白处平移视口
+  let suppressLayerClick = false;
+  let layerDrag = null;        // 选择工具下拖动图层在画布内的位置
+  let drawing = false;
+  let selection = null;       // { kind, points:[[x,y]], bbox?, closed? }
+  let lastPolyDown = { t: 0, x: 0, y: 0 };
+  let canvasSize = { w: 0, h: 0 };
+  // 裁剪工具：画布内可拖拽的裁剪框（画布像素坐标）。Enter 应用并同步画布尺寸，Esc 取消。
+  let cropMode = false;
+  let cropRect = null;        // { x, y, w, h }
+  let cropRatio = null;       // null = 自由比例；number = 宽 / 高
+  let cropDrag = null;        // { dir, start:[x,y], orig:{...}, prev:{...} }
+  let cropGroup = null;
+  const CROP_MIN = 8;
+  const CROP_HANDLES = ["nw", "n", "ne", "e", "se", "s", "sw", "w"];
+  const CROP_CURSORS = { nw: "nwse-resize", se: "nwse-resize", ne: "nesw-resize", sw: "nesw-resize", n: "ns-resize", s: "ns-resize", e: "ew-resize", w: "ew-resize", move: "move" };
+
+  function toLocal(pointer) {
+    if (!pointer || !stage) return null;
+    const s = stage.scaleX() || 1;
+    return [(pointer.x - stage.x()) / s, (pointer.y - stage.y()) / s];
+  }
+
+  /** 画布内的棋盘底纹，随画布一起缩放平移；画布外由 workspace 的深灰背景区分。 */
+  function makeCheckerPattern() {
+    const c = document.createElement("canvas");
+    c.width = 16; c.height = 16;
+    const ctx = c.getContext("2d");
+    ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, 16, 16);
+    ctx.fillStyle = "#dedede"; ctx.fillRect(0, 0, 8, 8); ctx.fillRect(8, 8, 8, 8);
+    return c;
+  }
+
+  // ---- 图层视觉：影调（LUT + HSV）、混合模式、缩放旋转 ----
+  // 算法与 store.mjs 的 buildChannelLut/applyAdjustmentsToBuffer 一致，保证渲染与合并结果对齐。
+  const BLEND_MAP = {
+    normal: "source-over", multiply: "multiply", screen: "screen", overlay: "overlay",
+    darken: "darken", lighten: "lighten", "color-dodge": "color-dodge", "color-burn": "color-burn",
+    "hard-light": "hard-light", "soft-light": "soft-light", difference: "difference", exclusion: "exclusion",
+  };
+  const clamp01 = (v) => Math.min(1, Math.max(0, v));
+
+  function evalCurve(pts, x) {
+    if (x <= pts[0][0]) return pts[0][1];
+    for (let i = 1; i < pts.length; i++) {
+      const [x0, y0] = pts[i - 1];
+      const [x1, y1] = pts[i];
+      if (x <= x1) return x1 === x0 ? y1 : y0 + ((y1 - y0) * (x - x0)) / (x1 - x0);
+    }
+    return pts[pts.length - 1][1];
+  }
+
+  function layerLut(adj) {
+    const lv = adj.levels || null, curves = adj.curves || null;
+    const gamma = adj.gamma ?? 1, bright = adj.brightness ?? 0, contrast = adj.contrast ?? 0;
+    const lut = new Uint8ClampedArray(256);
+    for (let i = 0; i < 256; i++) {
+      let v = i / 255;
+      if (lv) {
+        v = clamp01((v - lv.black) / Math.max(1e-6, lv.white - lv.black));
+        v = Math.pow(v, 1 / (lv.gamma ?? 1));
+      }
+      if (curves) v = evalCurve(curves, clamp01(v));
+      v = Math.pow(clamp01(v), 1 / gamma);
+      v += bright;
+      if (contrast) v = (v - 0.5) * (1 + contrast) + 0.5;
+      if (adj.invert) v = 1 - v;
+      lut[i] = Math.round(clamp01(v) * 255);
+    }
+    return lut;
+  }
+
+  function hasPixelWork(adj) {
+    if (!adj) return false;
+    if (adj.saturation || adj.hue || adj.grayscale) return true;
+    const lut = layerLut(adj);
+    for (let i = 0; i < 256; i++) if (lut[i] !== i) return true;
+    return false;
+  }
+
+  function rgbToHsv(r, g, b) {
+    const rn = r / 255, gn = g / 255, bn = b / 255;
+    const max = Math.max(rn, gn, bn), min = Math.min(rn, gn, bn), d = max - min;
+    let h = 0;
+    if (d) {
+      if (max === rn) h = ((gn - bn) / d + (gn < bn ? 6 : 0)) / 6;
+      else if (max === gn) h = ((bn - rn) / d + 2) / 6;
+      else h = ((rn - gn) / d + 4) / 6;
+    }
+    return [h, max ? d / max : 0, max];
+  }
+
+  function hsvToRgb(h, s, v) {
+    const i = Math.floor(h * 6), f = h * 6 - i;
+    const p = v * (1 - s), q = v * (1 - f * s), t = v * (1 - (1 - f) * s);
+    const rgb = [[v, t, p], [q, v, p], [p, v, t], [p, q, v], [t, p, v], [v, p, q]][((i % 6) + 6) % 6];
+    return rgb.map((x) => Math.round(clamp01(x) * 255));
+  }
+
+  /** Konva 自定义滤镜：LUT（色阶/曲线/伽马/亮度/对比度/反相）+ 饱和度/色相/去色。 */
+  function adjustmentFilter(adj,mask,layer) {
+    const lut = layerLut(adj);
+    const identity = Array.prototype.every.call(lut, (v, i) => v === i);
+    const sat = adj.saturation || 0, hue = adj.hue || 0, gray = !!adj.grayscale;
+    return function filter(imageData) {
+      const d = imageData.data;
+      const alpha=mask?.enabled?maskStencil(mask,layer,imageData).getContext("2d").getImageData(0,0,imageData.width,imageData.height).data:null;
+      for (let i = 0; i < d.length; i += 4) {
+        let r = identity ? d[i] : lut[d[i]];
+        let g = identity ? d[i + 1] : lut[d[i + 1]];
+        let b = identity ? d[i + 2] : lut[d[i + 2]];
+        if (gray) {
+          const y = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
+          r = g = b = y;
+        } else if (sat || hue) {
+          const [h0, s0, v0] = rgbToHsv(r, g, b);
+          const h = (((h0 + hue / 360) % 1) + 1) % 1;
+          [r, g, b] = hsvToRgb(h, clamp01(s0 * (1 + sat)), v0);
+        }
+        if(alpha){
+          const weight=(mask.invert?255-alpha[i+3]:alpha[i+3])/255;
+          r=d[i]+(r-d[i])*weight;g=d[i+1]+(g-d[i+1])*weight;b=d[i+2]+(b-d[i+2])*weight;
+        }
+        d[i] = r; d[i + 1] = g; d[i + 2] = b;
+      }
+    };
+  }
+
+  /** 把混合模式与影调挂到 Konva 节点上（有滤镜时必须 cache）。 */
+  function applyLayerVisual(node, l) {
+    const adj = l.adjustments || null;
+    const filters = [];
+    if (hasPixelWork(adj)) filters.push(adjustmentFilter(adj));
+    if (adj && adj.blur > 0) { node.blurRadius(adj.blur); filters.push(Konva.Filters.Blur); }
+    if (adj && adj.sharpen > 0) filters.push(Konva.Filters.Sharpen);
+    for (const a of l.effects?.adjustments || []) if (a.enabled) {
+      filters.push(adjustmentFilter(a.values,a.mask,l));
+    }
+    node.filters(filters);
+    node.globalCompositeOperation(BLEND_MAP[l.blend] || "source-over");
+    try { if (filters.length) node.cache({pixelRatio:1,x:0,y:0,width:node.width(),height:node.height()}); else node.clearCache(); } catch { /* 图片未就绪时忽略 */ }
+  }
+
+  function ensureStage() {
+    if (stage) return;
+    cropGroup = null;
+    const host = $("stage-host");
+    stage = new Konva.Stage({ container: host, width: host.clientWidth || 800, height: host.clientHeight || 600 });
+    imageLayer = new Konva.Layer();
+    uiLayer = new Konva.Layer();
+    surfaceLayer=new Konva.Layer();
+    stage.add(surfaceLayer,imageLayer, uiLayer);
+    checkerPattern = makeCheckerPattern();
+    transformer = new Konva.Transformer({
+      rotateEnabled: false, resizeEnabled: false, keepRatio: true, enabledAnchors: [],
+      borderStroke: "#8daeff", borderStrokeWidth: 2, borderDash: [5, 3], strokeScaleEnabled: false,
+    });
+    uiLayer.add(transformer);
+
+    stage.on("wheel", (e) => {
+      e.evt.preventDefault();
+      const old = stage.scaleX();
+      const pointer = stage.getPointerPosition();
+      if (!pointer) return;
+      const dir = e.evt.deltaY > 0 ? -1 : 1;
+      const factor = dir > 0 ? 1.08 : 1 / 1.08;
+      const next = Math.max(0.05, Math.min(8, old * factor));
+      const mousePointTo = { x: (pointer.x - stage.x()) / old, y: (pointer.y - stage.y()) / old };
+      stage.scale({ x: next, y: next });
+      stage.position({ x: pointer.x - mousePointTo.x * next, y: pointer.y - mousePointTo.y * next });
+      updateZoom(); saveView();
+    });
+
+    stage.on("mousedown touchstart", (e) => {
+      const p = stage.getPointerPosition();
+      if (!p) return;
+      const local = toLocal(p);
+      if (tool === "pick") {
+        const hit = vecPickAt(p);
+        if (hit) {
+          selectLayer(hit.layer.index);
+          selectVectorElement(hit.layer.index, hit.el.id);
+          vecDrag = { layerIndex: hit.layer.index, elementId: hit.el.id, startLocal: hit.local, dx: 0, dy: 0 };
+          setSendStatus(`已选中 ${hit.el.id}（${hit.el.t}）：拖动可移动，Del 删除，描述修改要求后发送`);
+          e.evt.preventDefault?.();
+          return;
+        }
+        clearVectorSelection();
+        // 没点到图形：仍然允许点图层把它选中
+        if (e.target?.name?.() === "bitmap-layer") {
+          selectLayer(Number(String(e.target.id()).replace("layer-", "")));
+        }
+        return;
+      }
+      if (tool === "text") {
+        // 文字落笔在图层像素空间，取点必须用图层逆变换（旋转/缩放的图层才不会放偏）
+        onTextDown(e, paintLocalPoint() || local);
+        return;
+      }
+      if (PAINT_TOOLS.includes(tool)) {
+        if(tool==="brush" && maskTarget){beginMask();return;}
+        startStroke();
+        return;
+      }
+      if (tool === "crop") {
+        onCropDown(e, local);
+        return;
+      }
+      if (tool === "rect" || tool === "poly" || tool === "free") {
+        onSelectionDown(e, p, local);
+        return;
+      }
+      const name = e.target.name();
+      // Konva.Image 的矩形命中区包含透明像素。按下时固定拖动目标，单击才允许改选。
+      suppressLayerClick = false;
+      if (!tool && (name === "bitmap-layer" || name === "canvas-surface")) {
+        const active = layerNodes.get(selectedIndex);
+        const node = active || (name === "bitmap-layer" ? e.target : null);
+        if (node) {
+          const index = active ? selectedIndex : Number(node.id().slice(6));
+          const layer = findLayer(index);
+          if (!layer || layer.locked || !node.visible()) {
+            suppressLayerClick = true;
+            setSendStatus("请先解锁或显示选中的图层");
+            return;
+          }
+          if (!active) selectLayer(index);
+          if (e.evt.type !== "touchstart") {
+            layerDrag = { node, index, start: local, originX: node.x(), originY: node.y(), moved: false };
+          }
+          return;
+        }
+      }
+      // 抓手工具：点在任何位置（包括图层上）都拖动画布视图。
+      if (tool === "pan" || e.target === stage || name === "canvas-frame" || name === "canvas-surface") {
+        drag = { startX: e.evt.clientX ?? e.evt.touches?.[0]?.clientX, startY: e.evt.clientY ?? e.evt.touches?.[0]?.clientY, panX: stage.x(), panY: stage.y() };
+        return;
+      }
+    });
+
+    stage.on("touchmove",()=>{if(maskDrawing)moveMask();});
+    stage.on("touchend",()=>{if(maskDrawing)finishMask();});
+    stage.on("dblclick", () => {
+      if (tool === "poly" && selection) { removeDuplicatePolyPoint(); finishSelection(); }
+    });
+
+    window.addEventListener("mousemove", (e) => {
+      if (cropMode && stage) {
+        const p = stage.getPointerPosition();
+        if (p) stage.container().style.cursor = CROP_CURSORS[cropDrag ? cropDrag.dir : hitCropDir(toLocal(p))] || "crosshair";
+      }
+      if (cropDrag && cropMode && stage && cropRect) {
+        const p = stage.getPointerPosition();
+        if (p) updateCropDrag(toLocal(p));
+        return;
+      }
+      if (vecDrag && stage) {
+        const node = layerNodes.get(vecDrag.layerIndex);
+        const abs = stage.getPointerPosition();
+        const local = abs ? vecLocalOf(node, abs) : null;
+        if (!local) return;
+        vecDrag.dx = local[0] - vecDrag.startLocal[0];
+        vecDrag.dy = local[1] - vecDrag.startLocal[1];
+        drawVecSelection({ dx: vecDrag.dx, dy: vecDrag.dy });
+        return;
+      }
+      if (text.drag) {
+        moveTextDrag();
+        return;
+      }
+      if(tool==="brush" && maskDrawing){moveMask();return;}
+      if (paint.session?.drawing) {
+        moveStroke();
+        return;
+      }
+      if (drag && stage && !drawing) {
+        stage.position({ x: drag.panX + (e.clientX - drag.startX), y: drag.panY + (e.clientY - drag.startY) });
+        updateZoom();
+        return;
+      }
+      if (layerDrag && stage && !drawing) {
+        const p = stage.getPointerPosition();
+        if (p) {
+          const now = toLocal(p);
+          const dx = now[0] - layerDrag.start[0], dy = now[1] - layerDrag.start[1];
+          if (!layerDrag.moved && Math.hypot(dx, dy) * stage.scaleX() < 2) return;
+          suppressLayerClick = layerDrag.moved = true;
+          layerDrag.node.position({ x: layerDrag.originX + dx, y: layerDrag.originY + dy });
+          imageLayer.batchDraw();
+          uiLayer.batchDraw();
+        }
+        return;
+      }
+      if (!drawing || !stage || !selection) return;
+      const p = stage.getPointerPosition();
+      if (!p) return;
+      const local = toLocal(p);
+      if (tool === "rect") { selection.points[1] = local; drawSelection(); }
+      else if (tool === "free") {
+        const last = selection.points.at(-1);
+        if (Math.hypot(local[0] - last[0], local[1] - last[1]) > 1.5) { selection.points.push(local); drawSelection(); }
+      }
+    });
+    window.addEventListener("mouseup", () => {
+      if (vecDrag) {
+        const d = vecDrag;
+        vecDrag = null;
+        const dx = round1(d.dx), dy = round1(d.dy);
+        if (Math.abs(dx) >= 0.5 || Math.abs(dy) >= 0.5) moveSelectedElement(dx, dy).catch(() => {});
+        else drawVecSelection();
+        return;
+      }
+      if (text.drag) { text.drag = null; return; }
+      if(tool==="brush" && maskDrawing){finishMask();return;}
+      if (paint.session?.drawing) { endStroke(); return; }
+      if (cropDrag) {
+        // 框外轻点不算重画，恢复原来的裁剪框
+        if (cropDrag.dir === "new" && cropRect && (cropRect.w < 16 || cropRect.h < 16)) cropRect = fitCropRect(cropDrag.prev);
+        cropDrag = null;
+        drawCrop(); updateCropBar();
+        return;
+      }
+      if (drag) { drag = null; saveView(); }
+      if (layerDrag) {
+        const { node, index, moved } = layerDrag;
+        layerDrag = null;
+        if (moved) {
+          if (standalone) pushLocalEdit();
+          // node.x() 是图层中心（旋转/缩放锚点），保存回左上角画布坐标。
+          saveLayerOffset(index, node.x() - node.width() / 2, node.y() - node.height() / 2);
+        }
+      }
+      if (drawing) { drawing = false; if (tool === "rect" || tool === "free") finishSelection(); }
+    });
+
+    const ro = new ResizeObserver(() => {
+      if (!stage) return;
+      const h = $("stage-host");
+      stage.width(h.clientWidth || 800);
+      stage.height(h.clientHeight || 600);
+      drawSelection();
+      updateZoom();
+    });
+    ro.observe($("stage-host"));
+  }
+
+  function updateZoom() {
+    if(tool==="brush")updateRing();
+    const pct = `${Math.round((stage ? stage.scaleX() : 1) * 100)}%`;
+    $("zoom-level").textContent = pct;
+    const cz = $("ci-zoom"); if (cz) cz.textContent = pct;
+    drawRulers();
+    // 裁剪框 / 文字框的边框与控制点按屏幕像素固定大小，缩放后必须重绘
+    if (cropMode) drawCrop();
+    if (tool === "text") drawTextFrame();
+  }
+
+  // ---- 画布信息：宽高可编辑 + 颜色模式/背景/显示模式/缩放/标签页/图层 ----
+  function renderCanvasInfo() {
+    const doc = currentDoc();
+    const layers = docLayers();
+    const docs = state?.documents || [];
+    const w = Math.round(canvasSize.w || 0), h = Math.round(canvasSize.h || 0);
+    const cw = $("ci-w"), ch = $("ci-h");
+    if (cw && document.activeElement !== cw) cw.value = w || "";
+    if (ch && document.activeElement !== ch) ch.value = h || "";
+    const mime = (layers.find((l) => l.mime)?.mime || "image/png").split("/")[1] || "png";
+    const alpha = layers.length > 1 || mime !== "jpeg";
+    $("ci-color").textContent = `${alpha ? "RGBA" : "RGB"} · 8bit`;
+    $("ci-bg").textContent = checker ? "透明" : "白色";
+    $("ci-mode").textContent = doc?.kind === "stack" ? `叠加 · ${doc.layerCount || layers.length} 层` : (layers.length ? "单图浏览" : "空");
+    $("ci-tabs").textContent = `${docs.length} 个`;
+    $("ci-layers").textContent = `${layers.length} 个`;
+    $("dim-label").textContent = w && h ? `${w} × ${h} px` : "—";
+    $("ci-mega").textContent = w && h ? `${(w * h / 1e6).toFixed(2)} MP` : "—";
+    updateCanvasApplyState();
+  }
+
+  function canvasInputsValid() {
+    const w = Number($("ci-w").value), h = Number($("ci-h").value);
+    return Number.isFinite(w) && Number.isFinite(h) && w >= 1 && h >= 1 && w <= 8192 && h <= 8192;
+  }
+
+  function updateCanvasApplyState() {
+    const btn = $("apply-canvas");
+    if (!btn) return;
+    const w = Number($("ci-w").value), h = Number($("ci-h").value);
+    const dirty = canvasInputsValid() && (w !== Math.round(canvasSize.w) || h !== Math.round(canvasSize.h));
+    btn.disabled = !dirty;
+    $("ci-w").classList.toggle("invalid", !!$("ci-w").value && (Number($("ci-w").value) < 1 || Number($("ci-w").value) > 8192));
+    $("ci-h").classList.toggle("invalid", !!$("ci-h").value && (Number($("ci-h").value) < 1 || Number($("ci-h").value) > 8192));
+  }
+
+  async function applyCanvasSize() {
+    const doc = currentDoc();
+    if (!doc) { setSendStatus("没有可调整的画布"); return; }
+    if (!canvasInputsValid()) { setSendStatus("请输入 1–8192 之间的整数宽高"); return; }
+    const width = Math.round(Number($("ci-w").value));
+    const height = Math.round(Number($("ci-h").value));
+    const syncLayers = $("sync-layers").checked;
+    if (standalone) {
+      const d = currentDoc(); if (d) { d.width = width; d.height = height; }
+      renderLayers(); applyState(state); fitView(); renderCanvasInfo();
+      setSendStatus(`独立预览：画布已调整为 ${width}×${height}${syncLayers ? "（预览未真正缩放图层像素）" : ""}`);
+      return;
+    }
+    const btn = $("apply-canvas");
+    btn.disabled = true;
+    try {
+      const r = await callTool("resize_canvas", { documentId: doc.id, width, height, syncLayers });
+      if (r?.structuredContent) { applyState(r.structuredContent); fitView(); }
+      setSendStatus(syncLayers
+        ? `画布已调整为 ${width}×${height}，${r?.resize?.scaledLayers ?? "全部"} 个图层已等比同步`
+        : `画布已调整为 ${width}×${height}，图层大小保持不变`);
+    } catch (e) {
+      setSendStatus(`调整画布失败：${e.message}`);
+    } finally {
+      renderCanvasInfo();
+    }
+  }
+
+  /** 顶部“调整画布”按钮：展开画布信息卡片并聚焦宽度输入。 */
+  function focusCanvasSize() {
+    const box = $("canvas-info");
+    if (box.classList.contains("collapsed")) {
+      box.classList.remove("collapsed");
+      $("canvas-heading").setAttribute("aria-expanded", "true");
+    }
+    const w = $("ci-w");
+    w.focus(); w.select();
+    setSendStatus("在画布信息里输入宽高后点「应用尺寸」；勾选「同步所有图层」会等比缩放图层像素");
+  }
+
+  function saveView() {
+    if(state?.requiresFolder)return;
+    if (!stage || !hostReady) return;
+    callTool("set_bitmap_view", { quiet:true, documentId:activeDocId, panX: stage.x(), panY: stage.y(), zoom: stage.scaleX(), selected: selectedIndex }).catch(() => {});
+  }
+
+  /** 保存图层在固定画布内的位置；坐标取整，避免视图状态被浮点噪声污染。 */
+  function saveLayerOffset(index, x, y) {
+    const px = Math.round(x), py = Math.round(y);
+    const l = findLayer(index);
+    if (l) { l.offsetX = px; l.offsetY = py; for (const item of docLayers()) delete item.report; renderPanel(); }
+    if (!standalone) callTool("set_layer_offset", { index, x: px, y: py }).catch(() => {});
+  }
+
+  function loadImage(src) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error("图片加载失败"));
+      img.src = src;
+    });
+  }
+
+  function layerShown(l) {
+    return l.visible !== false && (!flatten || l.index === selectedIndex);
+  }
+  function syncVisibility(redrawPanel = true) {
+    const layers = docLayers();
+    for (const l of layers) { delete l.report; layerNodes.get(l.index)?.visible(layerShown(l)); }
+    $("flatten-toggle").setAttribute("aria-pressed", String(flatten));
+    $("flatten-toggle").textContent = flatten ? "退出单层预览" : "仅显示当前层";
+    $("empty-state").hidden = layers.some(l => layerNodes.get(l.index)?.visible());
+    imageLayer?.batchDraw();
+    if (redrawPanel) renderPanel();
+  }
+
+  // Inspect raw alpha in horizontal strips, never modify the live canvas or the source.
+  function alphaStats(data, cover, start, opaqueLayer) {
+    let ink = 0, exposed = 0;
+    for (let p=3, k=start; p<data.length; p+=4,k++) {
+      const a = data[p];
+      if (!a) continue;
+      ink++;
+      if (!cover[k]) exposed++;
+      if (a === 255 && opaqueLayer) cover[k] = 1;
+    }
+    return {ink,exposed};
+  }
+
+  function inspectLayers() {
+    if (!layerNodes.size) return setSendStatus("图层尚未加载，请稍后重试");
+    const {w,h} = canvasSize;
+    const layers = docLayers().reverse();
+    if (!w || !h || !layers.length) return;
+    if (w*h > 64000000) return setSendStatus("画布太大，暂不支持像素检查");
+    const mask = new Uint8Array(w*h);
+    const cv = document.createElement("canvas");
+    const ctx = cv.getContext("2d",{willReadFrequently:true});
+    function scan(width,height,draw,coverage,opaque) {
+      cv.width = width; cv.height = Math.min(height,256);
+      let ink=0, exposed=0;
+      if (!cv.width || !cv.height) throw new Error("图层尺寸无效");
+      for (let y=0;y<height;y+=cv.height) {
+        ctx.setTransform(1,0,0,1,0,0);
+        ctx.clearRect(0,0,width,cv.height);
+        ctx.save(); ctx.translate(0,-y); draw(ctx); ctx.restore();
+        const pixels = ctx.getImageData(0,0,width,Math.min(cv.height,height-y)).data;
+        if (!coverage) {
+          for (let j=3;j<pixels.length;j+=4) if (pixels[j]) return true;
+        } else {
+          const result = alphaStats(pixels,coverage,y*width,opaque);
+          ink+=result.ink; exposed+=result.exposed;
+        }
+      }
+      return coverage ? {ink,exposed} : false;
+    }
+    for (const l of layers) {
+      const node = layerNodes.get(l.index);
+      if (!node) { l.report = "未加载，点刷新重试"; continue; }
+      if (!layerShown(l) || !l.opacity) { l.report = ""; continue; }
+      const img = node.image();
+      try {
+        const {ink,exposed} = scan(w,h,c=>{
+          c.translate(node.x(),node.y()); c.rotate(node.rotation()*Math.PI/180);
+          c.scale(node.scaleX(),node.scaleY());
+          c.drawImage(img,-node.offsetX(),-node.offsetY(),node.width(),node.height());
+        },mask,l.opacity === 1 && (!l.blend || l.blend === "normal") && !l.adjustments?.blur);
+        if (!ink) {
+          const hasPixels = scan(img.naturalWidth || img.width,img.naturalHeight || img.height,c=>c.drawImage(img,0,0));
+          l.report = hasPixels ? "内容在画布外" : "全透明，无可见像素";
+        } else l.report = exposed ? "有可见内容" : "被上层完全遮挡";
+      } catch { l.report = "无法检查像素"; }
+    }
+    cv.width = cv.height = 0;
+    renderPanel();
+    setSendStatus("检查完成，结果见左侧图层列表。按当前图层位置和原始透明度估算，不含滤镜效果。");
+  }
+
+  let renderEpoch = 0;
+  function maskStencil(mask,l,cv,buffers={}){
+    const stencil=buffers.stencil??=makeCanvas(cv.width,cv.height),m=stencil.getContext("2d");
+    m.globalCompositeOperation="source-over";
+    m.clearRect(0,0,cv.width,cv.height);
+    m.save();m.scale(cv.width/l.width,cv.height/l.height);
+    if(mask.points){
+      m.beginPath();
+      for(const [x,y] of mask.points) m.lineTo(x,y);
+      m.closePath();m.fill("evenodd");
+    }else m.fillRect(0,0,cv.width,cv.height);
+    m.lineCap=m.lineJoin="round";
+    for(const {points,size,mode} of mask.strokes||[]){
+      m.globalCompositeOperation=mode==="hide"?"destination-out":"source-over";
+      m.beginPath();
+      if(points.length===1){m.arc(...points[0],size/2,0,Math.PI*2);m.fill();}
+      else {m.lineWidth=size;for(const p of points)m.lineTo(...p);m.stroke();}
+    }
+    m.restore();
+    return stencil;
+  }
+  function maskImage(l,img,buffers={}) {
+    const mask=l?.effects?.mask;
+    if (!mask?.enabled) return img;
+    const cv=buffers.view??=makeCanvas(l.width,l.height),ctx=cv.getContext("2d");
+    ctx.globalCompositeOperation="copy";
+    ctx.drawImage(img,0,0,cv.width,cv.height);
+    const stencil=maskStencil(mask,l,cv,buffers);
+    ctx.globalCompositeOperation=mask.invert?"destination-out":"destination-in";
+    ctx.drawImage(stencil,0,0);
+    return cv;
+  }
+  async function renderLayers() {
+    const epoch = ++renderEpoch;
+    ensureStage();
+    surfaceLayer.destroyChildren();
+    imageLayer.destroyChildren();
+    vecSelNode = null;   // 跟着 canvasGroup 一起被销毁了，别留悬空引用
+    canvasGroup = new Konva.Group({ x: 0, y: 0, name: "canvas-group" });
+    imageLayer.add(canvasGroup);
+    layerNodes = new Map();
+    transformer.nodes([]);
+    const layers = docLayers();
+      if (!layers.length) {
+        canvasSize = { w: 0, h: 0 };
+        $("empty-state").hidden = false;
+        cropRect = null;
+        updateZoom();
+        drawSelection();
+        drawCrop();
+        return;
+      }
+    $("empty-state").hidden = true;
+
+    // 先解码图片拿真实尺寸：旧注册表可能没有 width/height（尤其是 JPEG/WebP），
+    // 不能因此把每个标签都退回成 512×512 或沿用上一个标签的画布。
+    const doc = currentDoc();
+    const loaded = [];
+    for (const l of layers) {
+      if (!l.src && l.format !== "svg") continue;
+      try {
+        const img = l.format === "svg" ? vectorCanvasFor(l) : await loadImage(l.src);
+        if (epoch !== renderEpoch) return;
+        const w = l.width || img.naturalWidth || img.width || 512;
+        const h = l.height || img.naturalHeight || img.height || 512;
+        if (!l.width) l.width = w;
+        if (!l.height) l.height = h;
+        loaded.push({ l, img, w, h });
+      } catch (e) { setSendStatus(`图层渲染失败（index=${l.index}）：${e.message}`); }
+    }
+
+    if (epoch !== renderEpoch) return;
+    // 固定画布：每个标签页各自保存尺寸；单图标签默认就等于这张图本身的尺寸。
+    const sized = layers.filter((l) => l.width && l.height);
+    let W = doc?.width || (layers.length === 1 ? sized[0]?.width : 0)
+      || (sized.length ? Math.max(...sized.map((l) => l.width)) : 0);
+    let H = doc?.height || (layers.length === 1 ? sized[0]?.height : 0)
+      || (sized.length ? Math.max(...sized.map((l) => l.height)) : 0);
+    if (doc && layers.length === 1 && sized.length === 1) {
+      W = doc.width || W; H = doc.height || H;
+      doc.width = W; doc.height = H;
+    }
+    canvasSize = { w: W || 512, h: H || 512 };
+
+    canvasSurface = new Konva.Rect({
+      x: 0, y: 0, width: canvasSize.w, height: canvasSize.h,
+      ...(checker ? { fillPatternImage: checkerPattern } : { fill: "#ffffff" }),
+      listening: true, name: "canvas-surface",
+    });
+    surfaceLayer.add(canvasSurface);
+    // 画布外内容一律不显示；图层只能在画布内移动布局。
+    canvasGroup.clip({ x: 0, y: 0, width: canvasSize.w, height: canvasSize.h });
+
+    for (const { l, img, w, h } of loaded) {
+      const visible = layerShown(l);
+      // 绕图层中心旋转/缩放：位置给中心点，offset 给半尺寸，left = x - offset*scale。
+      const sx = Number(l.scaleX) > 0 ? Number(l.scaleX) : 1;
+      const sy = Number(l.scaleY) > 0 ? Number(l.scaleY) : 1;
+      const node = new Konva.Image({
+        image: maskImage(l,img), width: w, height: h,
+        x: (l.offsetX || 0) + w / 2, y: (l.offsetY || 0) + h / 2,
+        offsetX: w / 2, offsetY: h / 2,
+        rotation: Number(l.rotation) || 0, scaleX: sx, scaleY: sy,
+        visible, opacity: l.opacity, id: `layer-${l.index}`, name: "bitmap-layer",
+      });
+      node.maskSource=img;
+      applyLayerVisual(node, l);
+      node.on("click tap", (e) => {
+        if (tool || suppressLayerClick || l.index === selectedIndex) return;
+        e.cancelBubble = true;
+        selectLayer(l.index);
+      });
+      if(l.effects?.mask?.enabled && l.effects.mask.below){
+        // Erase only earlier siblings. The checkerboard lives on its own canvas.
+        const cut=new Konva.Image({width:w,height:h,listening:false,globalCompositeOperation:"destination-out"});
+        const sync=()=>cut.setAttrs({x:node.x(),y:node.y(),offsetX:w/2,offsetY:h/2,
+          rotation:node.rotation(),scaleX:node.scaleX(),scaleY:node.scaleY(),opacity:node.opacity(),visible:node.visible()});
+        node.on("xChange yChange rotationChange scaleXChange scaleYChange opacityChange visibleChange",sync);
+        sync();
+        node.updateCut=mask=>{
+          const stencil=maskStencil(mask,l,{width:w,height:h});
+          if(mask.invert)cut.image(stencil);
+          else{
+            const inverse=makeCanvas(w,h),ctx=inverse.getContext("2d");
+            ctx.fillRect(0,0,w,h);ctx.globalCompositeOperation="destination-out";ctx.drawImage(stencil,0,0);
+            cut.image(inverse);
+          }
+        };
+        node.updateCut(l.effects.mask);
+        canvasGroup.add(cut);
+      }
+      canvasGroup.add(node);
+      layerNodes.set(l.index, node);
+    }
+
+    // 边界画在裁剪组之外，始终可见，用来区分画布内外。
+    canvasFrame = new Konva.Rect({
+      x: 0, y: 0, width: canvasSize.w, height: canvasSize.h,
+      stroke: "#8daeff", strokeWidth: 2, strokeScaleEnabled: false,
+      listening: false, name: "canvas-frame",
+    });
+    imageLayer.add(canvasFrame);
+
+    if (!tool && selectedIndex != null && layerNodes.has(selectedIndex)) transformer.nodes([layerNodes.get(selectedIndex)]);
+    $("empty-state").hidden = [...layerNodes.values()].some((n) => n.visible());
+    // 画布尺寸可能因裁剪/调整而变化，裁剪框跟着收进新画布
+    if (cropMode && cropRect) { cropRect = fitCropRect(cropRect); updateCropBar(); }
+    updateZoom();
+    drawSelection();
+    drawCrop();
+    // 节点是重建过的：箭头选中的元素框也要跟着重画（模型变了就自然消失）
+    if (tool === "pick" && vecSel) { if (vecSelectedTarget()) drawVecSelection(); else clearVectorSelection(true); }
+    // 节点是重建过的：落笔会话要把本地 canvas 重新挂到新节点上，否则画的东西看不见
+    if (paint.session) {
+      if (layerNodes.has(paint.session.index)) rebindPaintNode();
+      else teardownPaint();
+    }
+  }
+
+  function fitView() {
+    if (!stage) return;
+    // 以固定画布为基准适配窗口，而不是以可能被移出画布的图层为基准。
+    const w = canvasSize.w, h = canvasSize.h;
+    if (!w || !h) return;
+    const sw = stage.width(), sh = stage.height();
+    const s = Math.max(0.05, Math.min((sw - 48) / w, (sh - 48) / h, 1));
+    stage.scale({ x: s, y: s });
+    stage.position({ x: (sw - w * s) / 2, y: (sh - h * s) / 2 });
+    updateZoom(); saveView();
+  }
+
+  function zoomAt(factor) {
+    if (!stage) return;
+    const cx = stage.width() / 2, cy = stage.height() / 2;
+    const old = stage.scaleX();
+    const next = Math.max(0.05, Math.min(8, old * factor));
+    const p = { x: (cx - stage.x()) / old, y: (cy - stage.y()) / old };
+    stage.scale({ x: next, y: next });
+    stage.position({ x: cx - p.x * next, y: cy - p.y * next });
+    updateZoom(); saveView();
+  }
+
+  // ---- 标尺：显示画布内部坐标，随视口缩放 / 平移实时联动 ----
+  const RULER_STEPS = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000];
+
+  function rulerStep(scale) {
+    return RULER_STEPS.find((v) => v * scale >= 64) || RULER_STEPS[RULER_STEPS.length - 1];
+  }
+
+  function rulerCanvas(canvas, w, h, dpr) {
+    const pw = Math.round(w * dpr), ph = Math.round(h * dpr);
+    if (canvas.width !== pw || canvas.height !== ph) { canvas.width = pw; canvas.height = ph; }
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = "#2b2b2b"; ctx.fillRect(0, 0, w, h);
+    return ctx;
+  }
+
+  function drawRulers() {
+    const rh = $("ruler-h"), rv = $("ruler-v");
+    if (!rh || !rv) return;
+    const w = rh.clientWidth, h = rh.clientHeight, vw = rv.clientWidth, vh = rv.clientHeight;
+    if (!w || !h || !vw || !vh) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const s = stage ? stage.scaleX() || 1 : 1;
+    const ox = stage ? stage.x() : 0, oy = stage ? stage.y() : 0;
+    const step = rulerStep(s), minor = step / 5;
+
+    // 水平标尺：数字在上，刻度自底边向上；主刻度 7px，次刻度 3px
+    const hc = rulerCanvas(rh, w, h, dpr);
+    hc.lineWidth = 1; hc.font = "9px sans-serif"; hc.textBaseline = "top";
+    hc.strokeStyle = "#565656"; hc.beginPath();
+    const hmFrom = Math.floor((-ox / s) / minor) * minor, hmTo = Math.ceil(((w - ox) / s) / minor) * minor;
+    for (let v = hmFrom; v <= hmTo; v += minor) {
+      if (Math.abs(v / step - Math.round(v / step)) < 1e-6) continue;
+      const x = Math.round(ox + v * s) + 0.5;
+      if (x >= 0 && x <= w) { hc.moveTo(x, h); hc.lineTo(x, h - 3); }
+    }
+    hc.stroke();
+    hc.strokeStyle = "#8a8a8a"; hc.fillStyle = "#bdbdbd"; hc.beginPath();
+    const hFrom = Math.floor((-ox / s) / step) * step, hTo = Math.ceil(((w - ox) / s) / step) * step;
+    for (let v = hFrom; v <= hTo; v += step) {
+      const x = Math.round(ox + v * s) + 0.5;
+      if (x < 0 || x > w) continue;
+      hc.moveTo(x, h); hc.lineTo(x, h - 7);
+      hc.fillText(String(v), x + 2, 1);
+    }
+    hc.stroke();
+    const hOrigin = Math.round(ox);
+    if (hOrigin >= 0 && hOrigin <= w) {
+      hc.fillStyle = "#8daeff"; hc.beginPath();
+      hc.moveTo(hOrigin - 4, 0); hc.lineTo(hOrigin + 4, 0); hc.lineTo(hOrigin, 6);
+      hc.closePath(); hc.fill();
+    }
+
+    // 垂直标尺：数字竖排（旋转 -90°），刻度自右边向左
+    const vc = rulerCanvas(rv, vw, vh, dpr);
+    vc.lineWidth = 1; vc.font = "9px sans-serif"; vc.textBaseline = "middle";
+    vc.strokeStyle = "#565656"; vc.beginPath();
+    const vmFrom = Math.floor((-oy / s) / minor) * minor, vmTo = Math.ceil(((vh - oy) / s) / minor) * minor;
+    for (let v = vmFrom; v <= vmTo; v += minor) {
+      if (Math.abs(v / step - Math.round(v / step)) < 1e-6) continue;
+      const y = Math.round(oy + v * s) + 0.5;
+      if (y >= 0 && y <= vh) { vc.moveTo(vw, y); vc.lineTo(vw - 3, y); }
+    }
+    vc.stroke();
+    vc.strokeStyle = "#8a8a8a"; vc.fillStyle = "#bdbdbd"; vc.beginPath();
+    const vFrom = Math.floor((-oy / s) / step) * step, vTo = Math.ceil(((vh - oy) / s) / step) * step;
+    for (let v = vFrom; v <= vTo; v += step) {
+      const y = Math.round(oy + v * s) + 0.5;
+      if (y < 0 || y > vh) continue;
+      vc.moveTo(vw, y); vc.lineTo(vw - 7, y);
+      vc.save(); vc.translate(vw - 10, y); vc.rotate(-Math.PI / 2); vc.fillText(String(v), 0, 0); vc.restore();
+    }
+    vc.stroke();
+    const vOrigin = Math.round(oy);
+    if (vOrigin >= 0 && vOrigin <= vh) {
+      vc.fillStyle = "#8daeff"; vc.beginPath();
+      vc.moveTo(0, vOrigin - 4); vc.lineTo(0, vOrigin + 4); vc.lineTo(6, vOrigin);
+      vc.closePath(); vc.fill();
+    }
+  }
+
+  // ---- 选区工具（画布内部坐标，随对话一起发给 Qoder） ----
+  function onSelectionDown(e, p, local) {
+    if (tool === "poly") {
+      const now = Date.now();
+      const isDouble = selection && selection.kind === "poly" && now - lastPolyDown.t < 350
+        && Math.hypot(p.x - lastPolyDown.x, p.y - lastPolyDown.y) < 8;
+      lastPolyDown = { t: now, x: p.x, y: p.y };
+      if (isDouble) { removeDuplicatePolyPoint(); finishSelection(); return; }
+      if (!selection || selection.kind !== "poly") {
+        selection = { kind: "poly", points: [local], closed: false };
+        setSendStatus("继续点击添加顶点，双击或点回起点闭合");
+      } else {
+        const first = selection.points[0];
+        if (selection.points.length >= 3 && Math.hypot(local[0] - first[0], local[1] - first[1]) * (stage.scaleX() || 1) <= 10) {
+          finishSelection(); return;
+        }
+        const last = selection.points.at(-1);
+        if (Math.hypot(local[0] - last[0], local[1] - last[1]) < 0.5) return;
+        selection.points.push(local);
+      }
+      drawSelection();
+      return;
+    }
+    drawing = true;
+    selection = tool === "rect" ? { kind: "rect", points: [local, local], closed: true } : { kind: "free", points: [local] };
+    drawSelection();
+  }
+
+  function removeDuplicatePolyPoint() {
+    if (!selection || selection.kind !== "poly" || selection.points.length < 2) return;
+    const a = selection.points.at(-1), b = selection.points.at(-2);
+    if (Math.hypot(a[0] - b[0], a[1] - b[1]) * (stage.scaleX() || 1) < 8) selection.points.pop();
+  }
+
+  function finishSelection() {
+    if (!selection) return;
+    const pts = selection.points;
+    const need = selection.kind === "poly" ? 3 : 2;
+    if (pts.length < need) { clearSelection(); setSendStatus("选区点太少，请重试"); return; }
+    if (selection.kind !== "free") {
+      const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
+      const minX = Math.floor(Math.min(...xs)), minY = Math.floor(Math.min(...ys));
+      const maxX = Math.ceil(Math.max(...xs)), maxY = Math.ceil(Math.max(...ys));
+      selection.bbox = { x: minX, y: minY, width: Math.max(1, maxX - minX), height: Math.max(1, maxY - minY) };
+      if (selection.bbox.width < 3 || selection.bbox.height < 3) { clearSelection(); setSendStatus("选区太小，请重试"); return; }
+    }
+    selection.closed = true;
+    drawSelection();
+    setSendStatus("选区已就绪，可以写提示词了");
+    if (!standalone) callTool("set_bitmap_selection", { documentId: activeDocId, region: regionForMessage() }).catch(() => {});
+  }
+
+  function clearSelection() {
+    selection = null;
+    drawing = false;
+    drawSelection();
+    setSendStatus("选区已清除");
+    if (!standalone) callTool("set_bitmap_selection", { region: null }).catch(() => {});
+  }
+
+  function drawSelection() {
+    if (!uiLayer) return;
+    if (selectionNode) { selectionNode.destroy(); selectionNode = null; }
+    if (selection && selection.points.length) {
+      const pts = selection.points;
+      const common = { stroke: "#a8b9ff", strokeWidth: 1.5 / (stage.scaleX() || 1), dash: [6, 4], listening: false };
+      if (selection.kind === "rect" && pts.length >= 2) {
+        const [a, b] = pts;
+        selectionNode = new Konva.Rect({ ...common, x: Math.min(a[0], b[0]), y: Math.min(a[1], b[1]), width: Math.abs(b[0] - a[0]), height: Math.abs(b[1] - a[1]) });
+      } else {
+        selectionNode = new Konva.Line({ ...common, points: pts.flat(), closed: !!selection.closed, fill: selection.closed ? "#8daeff14" : undefined });
+      }
+      uiLayer.add(selectionNode);
+    }
+    uiLayer.batchDraw();
+    updateSelInfo();
+  }
+
+  function downsample(points, max) {
+    if (points.length <= max) return points;
+    const step = points.length / max;
+    const out = [];
+    for (let i = 0; i < max; i++) out.push(points[Math.floor(i * step)]);
+    return out;
+  }
+
+  function regionForMessage() {
+    if (!selection) return null;
+    const pts = downsample(selection.points.map(([x, y]) => [Math.round(x), Math.round(y)]), 600);
+    if (selection.kind === "rect") return { type: "rect", ...selection.bbox };
+    if (selection.kind === "poly") return { type: "polygon", points: pts, bbox: selection.bbox };
+    return { type: "freehand", points: pts };
+  }
+
+  function describeRegion(r) {
+    if (!r) return "未指定选区，可修改整张图片。";
+    if (r.type === "rect") return `矩形选区（图片内部坐标）：x=${r.x}, y=${r.y}, width=${r.width}, height=${r.height}。请重点修改该区域，区域外保持不变。`;
+    if (r.type === "polygon") return `多边形选区顶点（图片内部坐标，依次连接并闭合）：${JSON.stringify(r.points)}。请只修改该多边形围成的区域，区域外保持不变。`;
+    return `手绘选区轮廓点（图片内部坐标，按绘制顺序依次连接并闭合）：${JSON.stringify(r.points)}。这是用户手绘的精确轮廓，请按轮廓范围修改，不要用外接矩形代替，区域外保持不变。`;
+  }
+
+  /** 「对象选择」箭头选中的元素 → 随提示词一起发给 Agent 的目标描述。 */
+  function vecTargetForMessage() {
+    if (tool !== "pick") return null;
+    const hit = vecSelectedTarget();
+    if (!hit) return null;
+    const b = hit.bbox;
+    return {
+      documentId: currentDoc()?.id || null,
+      layerIndex: hit.layer.index,
+      elementId: hit.el.id,
+      tag: hit.el.t,
+      bbox: b ? { x: Math.round(b.x), y: Math.round(b.y), width: Math.round(b.width), height: Math.round(b.height) } : null,
+      text: hit.el.t === "text" ? String(hit.el.props?.text || "").slice(0, 40) : null,
+    };
+  }
+
+  function updateSelInfo() {
+    const el = $("sel-info");
+    if (!selection) { el.textContent = "未选择区域"; return; }
+    const n = selection.points.length;
+    if (selection.kind === "rect") el.textContent = selection.bbox ? `矩形选区 (${selection.bbox.x},${selection.bbox.y}) ${selection.bbox.width}×${selection.bbox.height}` : "矩形选区：拖动中";
+    else if (selection.kind === "poly") el.textContent = `多边形选区：${n} 顶点${selection.bbox ? ` · ${selection.bbox.width}×${selection.bbox.height}` : " · 未闭合"}`;
+    else el.textContent = `手绘选区：${n} 点 · 轮廓原样发送`;
+  }
+
+  const TOOL_NAMES = { rect: "矩形选区", poly: "多边形选区", free: "手绘选区", pan: "抓手工具", crop: "裁剪", brush: "画笔", shape: "图形", fill: "填充", gradient: "渐变", text: "文字", pick: "对象选择" };
+  function setTool(next,mode=null,id=null) {
+    if(maskDrawing){maskDrawing=null;renderLayers();}
+    if(maskTarget){
+      $("paint-bar").hidden=true;
+      document.querySelectorAll(".adj-row.active").forEach(row=>row.classList.remove("active"));
+    }
+    maskTarget=mode?{index:selectedIndex,mode,id}:null;
+    // 进入裁剪时优先沿用已有的矩形选区作为初始裁剪框
+    const prefill = next === "crop" && tool !== "crop" && selection?.kind === "rect" && selection.bbox ? { ...selection.bbox } : null;
+    tool = tool === next && !mode ? null : next;
+    updateRing();
+    layerDrag = null;
+    drawing = false;
+    if (selection) clearSelection();
+    for (const btn of document.querySelectorAll(".tool[data-tool]")) btn.setAttribute("aria-pressed", String(btn.dataset.tool === tool));
+    $("pan-tool").setAttribute("aria-pressed", String(tool === "pan"));
+    $("crop-tool").setAttribute("aria-pressed", String(tool === "crop"));
+    $("select-tool").setAttribute("aria-pressed", String(!tool));
+    if (!tool && selectedIndex != null && layerNodes.has(selectedIndex)) transformer.nodes([layerNodes.get(selectedIndex)]);
+    else transformer.nodes([]);
+    if (tool === "crop") enterCrop(prefill);
+    else if (cropMode) exitCrop();
+    uiLayer.batchDraw();
+    const doc = currentDoc();
+    $("tool-label").textContent = tool ? TOOL_NAMES[tool] : `选择图层 · ${doc?.kind === "stack" ? "叠加模式" : "浏览模式"}`;
+    $("workspace").dataset.mode = ["text", "pick"].includes(tool) ? tool : ["rect", "poly", "free", "crop", "brush", "shape", "fill", "gradient"].includes(tool) ? "select" : (tool === "pan" ? "pan" : "browse");
+    if (tool !== "pick") clearVectorSelection(true);
+    $("hint").textContent = tool === "rect" ? "按住拖动拉出矩形选区，选区坐标会随提示词发送"
+      : tool === "poly" ? "依次点击顶点，双击或点回起点闭合"
+      : tool === "free" ? "按住自由描绘，轮廓点会原样发给模型"
+      : tool === "crop" ? "拖动白点调整裁剪框 · 框内拖动移动 · 框外拖动重画 · 方向键微调 · Enter 裁剪 · Esc 取消"
+      : tool === "pick" ? "点画布里的图形选中它（只选矢量层的图形）· 拖动移动 · 方向键微移 · Del 删除"
+      : tool === "brush" ? "按住拖动落笔 · [ ] 调笔刷大小 · X 交换色 · Shift 直线（松开前）· Esc 退出"
+      : tool === "shape" ? "拖出图形 · 填充用前景色、边框用背景色 · 运算可选合并/减去/交叉/异或"
+      : tool === "fill" ? "点一下用前景色填充相近色区域 · 容差可调 · 减去=挖空"
+      : tool === "gradient" ? "从起点拖到终点拉渐变（前景→背景）· Esc 退出"
+      : tool === "text" ? "点画布放文字框 · 拖动移动 · 面板调字体/字号/描边/阴影 · Ctrl+Enter 落笔 · Esc 退出"
+      : tool === "pan" ? "按住任意位置拖动画布 · 滚轮缩放"
+      : "点击图层选中 · 拖动图层调整画布内位置 · 滚轮缩放";
+    $("composer").classList.toggle("ai-target", ["rect", "poly", "free"].includes(tool));
+    updateTargetLabel();
+    // 落笔工具需要一个「本地 canvas 会话」，选中即准备好目标图层；退出即还原节点。
+    if(maskTarget){
+      if(paint.session)teardownPaint();
+      $("tool-label").textContent=id?"调整层蒙版":"蒙版画笔";
+      $("hint").textContent="硬边圆笔 · X 切换隐藏/恢复 · [ ] 调大小 · Esc 完成";
+      $("mask-mode").value=mode;
+      updatePaintBar();syncPaintInputs();
+    }else if (EDIT_TOOLS.includes(tool)) {
+      preparePaint()
+        .then(() => { if (tool === "text") enterText(); })
+        .catch((e) => setSendStatus(`准备落笔失败：${e.message}`));
+    } else if (paint.session) teardownPaint();
+  }
+
+  // ---- 撤销/重做：宿主用服务端历史栈，独立预览用本地快照 ----
+  function updateHistoryButtons() {
+    const h = standalone ? localHistory : (state?.history || { canUndo: false, canRedo: false });
+    const canUndo = standalone ? h.past.length > 0 : !!h.canUndo;
+    const canRedo = standalone ? h.future.length > 0 : !!h.canRedo;
+    $("undo-edit").disabled = !canUndo;
+    $("redo-edit").disabled = !canRedo;
+  }
+
+  function localSnapshot() {
+    if (!state) return null;
+    return {
+      layers: (state.layers || []).map((l) => ({ index: l.index, visible: l.visible, locked: l.locked, opacity: l.opacity, offsetX: l.offsetX || 0, offsetY: l.offsetY || 0 })),
+      documents: (state.documents || []).map((d) => ({
+        id: d.id, layerIndexes: [...(d.layerIndexes || [])],
+        width: d.width || (d.id === activeDocId ? canvasSize.w : d.width),
+        height: d.height || (d.id === activeDocId ? canvasSize.h : d.height),
+      })),
+      activeDocId, selected: selectedIndex,
+      selection: selection ? JSON.parse(JSON.stringify(selection)) : null,
+    };
+  }
+
+  function pushLocalEdit() {
+    if (!standalone || !state) return;
+    localHistory.past.push(localSnapshot());
+    if (localHistory.past.length > 50) localHistory.past.shift();
+    localHistory.future = [];
+    updateHistoryButtons();
+  }
+
+  function applyLocalSnapshot(snap) {
+    if (!snap || !state) return;
+    for (const l of state.layers || []) {
+      const v = snap.layers.find((x) => x.index === l.index);
+      if (v) Object.assign(l, { visible: v.visible, locked: v.locked, opacity: v.opacity, offsetX: v.offsetX, offsetY: v.offsetY });
+    }
+    for (const d of state.documents || []) {
+      const v = snap.documents.find((x) => x.id === d.id);
+      if (v) {
+        d.layerIndexes = [...v.layerIndexes];
+        if (typeof v.width === "number" && v.width > 0) d.width = v.width;
+        if (typeof v.height === "number" && v.height > 0) d.height = v.height;
+      }
+    }
+    activeDocId = snap.activeDocId;
+    selectedIndex = snap.selected;
+    selection = snap.selection ? JSON.parse(JSON.stringify(snap.selection)) : null;
+    renderTabs(); renderLayers(); renderPanel(); renderCanvasInfo(); drawSelection(); updateTargetLabel(); updateHistoryButtons();
+  }
+
+  async function undoAction() {
+    if (standalone) {
+      if (!localHistory.past.length) return;
+      localHistory.future.push(localSnapshot());
+      applyLocalSnapshot(localHistory.past.pop());
+      setSendStatus("已撤销上一步编辑");
+      return;
+    }
+    try {
+      if(text.items.length) await bakeTexts({reason:"save"});
+      if(paint.session) setTool(null);
+      const r = await callTool("undo_bitmap_edit");
+      if (r?.structuredContent) { applyState(r.structuredContent); setSendStatus("已撤销上一步编辑"); }
+    } catch (e) { setSendStatus(`撤销失败：${e.message}`); }
+  }
+
+  async function redoAction() {
+    if (standalone) {
+      if (!localHistory.future.length) return;
+      localHistory.past.push(localSnapshot());
+      applyLocalSnapshot(localHistory.future.pop());
+      setSendStatus("已重做编辑");
+      return;
+    }
+    try {
+      if(paint.session) setTool(null);
+      const r = await callTool("redo_bitmap_edit");
+      if (r?.structuredContent) { applyState(r.structuredContent); setSendStatus("已重做编辑"); }
+    } catch (e) { setSendStatus(`重做失败：${e.message}`); }
+  }
+
+  // ---- 导入 / 导出 ----
+  function readFileAsDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(new Error(`读取 ${file.name} 失败`));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  // ---- 导入来源：默认系统「下载」目录（Windows / macOS / Linux 各自解析） ----
+  const IMAGE_PICKER_TYPES = [{
+    description: "图片",
+    accept: {
+      "image/png": [".png"], "image/jpeg": [".jpg", ".jpeg"], "image/webp": [".webp"],
+      "image/gif": [".gif"], "image/bmp": [".bmp"],
+    },
+  }];
+
+  /**
+   * 能否让选择器从「下载」开始：需要 File System Access API，且必须是顶层页面。
+   * 跨源 iframe（宿主侧栏）里浏览器会拒绝弹选择器，只能回退到 <input type=file>。
+   */
+  function canStartInDownloads() {
+    try { return typeof window.showOpenFilePicker === "function" && window.self === window.top; }
+    catch { return false; }
+  }
+
+  async function pickImagesAtDownloads() {
+    const handles = await window.showOpenFilePicker({ multiple: true, startIn: "downloads", types: IMAGE_PICKER_TYPES });
+    return Promise.all(handles.map((h) => h.getFile()));
+  }
+
+  async function openImportPicker() {
+    setImportMenu(false);
+    if (canStartInDownloads()) {
+      try {
+        const files = await pickImagesAtDownloads();
+        if (files?.length) await importFiles(files);
+        return;
+      } catch (err) {
+        if (err?.name === "AbortError") return; // 用户自己取消，不用提示
+        // 宿主策略/权限拒绝 → 回退系统文件框
+      }
+    }
+    $("file-input").click();
+    setSendStatus("已打开系统文件选择器：宿主不允许指定起始目录，请切到「下载」；或用下拉里的「从下载目录导入」");
+  }
+
+  /** 由服务器读「下载」目录（%USERPROFILE%\Downloads / ~/Downloads / xdg-user-dir DOWNLOAD），不受 iframe 限制。 */
+  async function importFromDownloads() {
+    setImportMenu(false);
+    if (standalone) { setSendStatus("独立预览没有服务器，读不到下载目录；请用「选择图片」"); return; }
+    try {
+      const r = await callTool("import_bitmap_images", { fromDownloads: 12 });
+      if (r?.structuredContent) { applyState(r.structuredContent); fitView(); }
+      const imported = r?.structuredContent?.imported || [];
+      const dir = r?.structuredContent?.downloadsDir || "下载目录";
+      setSendStatus(imported.length ? `已从 ${dir} 导入 ${imported.length} 张图片` : `「下载」目录没有可导入的图片（${dir}）`);
+    } catch (e) { setSendStatus(`导入失败：${e.message}`); }
+  }
+
+  /** visible 显式设置；不传则切换。菜单开合只改 hidden，不做位移计算。 */
+  function setImportMenu(visible) {
+    const menu = $("import-menu");
+    if (!menu) return;
+    menu.hidden = !visible;
+    $("import-menu-btn").setAttribute("aria-expanded", String(visible));
+  }
+  function toggleImportMenu() {
+    const menu = $("import-menu");
+    if (!menu) return;
+    setImportMenu(menu.hidden);
+  }
+
+  async function importFiles(fileList) {
+    const files = [...(fileList || [])].filter((f) => /^image\//i.test(f.type));
+    if (!files.length) { setSendStatus("请选择图片文件"); return; }
+    const images = [];
+    for (const f of files) {
+      if (f.size > 8 * 1024 * 1024) { setSendStatus(`${f.name} 超过 8MB，未导入`); continue; }
+      images.push({ name: f.name, dataUrl: await readFileAsDataUrl(f) });
+    }
+    if (!images.length) return;
+    const MAX = 50;
+    if (!standalone) {
+      try {
+        const r = await callTool("import_bitmap_images", { images });
+        if (r?.structuredContent) { applyState(r.structuredContent); fitView(); }
+        const imported = r?.structuredContent?.imported || [];
+        setSendStatus(`已导入 ${imported.length} 张图片${r?.structuredContent?.warnings?.length ? `：${r.structuredContent.warnings.join("；")}` : ""}`);
+      } catch (e) { setSendStatus(`导入失败：${e.message}`); }
+      return;
+    }
+    // 独立预览：直接追加到内存状态，不写磁盘；导入不计入撤销历史。
+    const base = (state?.layers?.length) || 0;
+    const added = images.map((im, k) => ({
+      index: base + k, id: im.name, name: im.name.replace(/\.[^.]+$/, ""), fileName: im.name,
+      tool: "imported", prompt: null,
+      mime: /^data:([^;]+);/.exec(im.dataUrl)?.[1] || "image/png",
+      size: Math.round(im.dataUrl.length * 0.75), createdAt: null, src: im.dataUrl,
+      width: null, height: null, visible: true, locked: false, opacity: 1, offsetX: 0, offsetY: 0,
+      groupKind: "single",
+    }));
+    state = state || { sessions: [], warnings: [], view: { panX: 0, panY: 0, zoom: 1 } };
+    state.layers = [...(state.layers || []), ...added];
+    state.documents = [
+      ...(state.documents || []),
+      ...added.map((l) => ({ id: `single-${l.index}`, name: l.name, kind: "single", groupKind: "single", groupId: null, layerCount: 1, layerIndexes: [l.index], width: null, height: null })),
+    ];
+    state.activeDocumentId = `single-${base}`;
+    localHistory = { past: [], future: [] };
+    selectedIndex = base; selection = null;
+    applyState(state); fitView();
+    setSendStatus(`独立预览：已载入 ${added.length} 张本地图片`);
+  }
+
+  // ---- 导出：模态框设置格式 / 质量 / 倍率 / 背景 / 文件名 / 存储位置 ----
+  const EXPORT_FORMATS = {
+    png: { mime: "image/png", ext: "png", alpha: true, label: "PNG" },
+    jpeg: { mime: "image/jpeg", ext: "jpg", alpha: false, label: "JPEG" },
+    webp: { mime: "image/webp", ext: "webp", alpha: true, label: "WebP" },
+  };
+  let exportPickedName = null;
+  let exportNameAuto = true;
+  let exportLastAlphaBg = "transparent";
+
+  function exportNameFor(doc, w, h) {
+    const base = (doc?.name || "bitmap").replace(/[\\/:*?"<>|]/g, "_").slice(0, 60) || "bitmap";
+    return `${base}-${Math.round(w || canvasSize.w)}x${Math.round(h || canvasSize.h)}`;
+  }
+
+  function exportOptions() {
+    const format = $("export-format").value;
+    const fmt = EXPORT_FORMATS[format] || EXPORT_FORMATS.png;
+    const scale = Number($("export-scale").value) || 1;
+    const quality = Number($("export-quality").value) || 92;
+    let bg = $("export-bg").value;
+    if (!fmt.alpha && bg === "transparent") bg = "white";
+    return {
+      format, fmt, scale, quality, bg,
+      bgColor: $("export-bg-color").value || "#ffffff",
+      name: ($("export-name").value || "").trim(),
+      location: document.querySelector('input[name="export-loc"]:checked')?.value || "download",
+      width: Math.max(1, Math.round(canvasSize.w * scale)),
+      height: Math.max(1, Math.round(canvasSize.h * scale)),
+    };
+  }
+
+  function estimateExportSize(o) {
+    const px = o.width * o.height;
+    if (o.format === "png") return px * 0.8; // 无损 + alpha 的粗略均值
+    const q = Math.max(0.4, Math.min(1, o.quality / 100));
+    return px * (o.format === "webp" ? 0.22 : 0.35) * q * q;
+  }
+
+  function formatBytes(n) {
+    if (!Number.isFinite(n) || n <= 0) return "未知";
+    if (n < 1024 * 1024) return `${Math.max(1, Math.round(n / 1024))} KB`;
+    return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  }
+
+  function updateExportForm() {
+    const scale = Number($("export-scale").value) || 1;
+    const outW = Math.max(1, Math.round(canvasSize.w * scale));
+    const outH = Math.max(1, Math.round(canvasSize.h * scale));
+    // 文件名跟随倍率自动更新；用户手动改过就不再覆盖。
+    if (exportNameAuto) $("export-name").value = exportNameFor(currentDoc(), outW, outH);
+    const o = exportOptions();
+    const isPng = o.format === "png";
+    $("quality-field").classList.toggle("is-disabled", isPng);
+    $("export-quality").disabled = isPng;
+    $("quality-value").textContent = isPng ? "无损" : String(o.quality);
+    const bgSel = $("export-bg");
+    const transparentOpt = bgSel.querySelector('option[value="transparent"]');
+    if (transparentOpt) transparentOpt.disabled = !o.fmt.alpha;
+    $("bg-color-row").hidden = bgSel.value !== "custom";
+    const bgLabel = { transparent: "透明", white: "白色", black: "黑色", custom: o.bgColor }[o.bg] || "透明";
+    const layers = docLayers().filter((l) => l.visible && l.src).length;
+    $("export-summary").textContent =
+      `${o.width} × ${o.height} px · ${o.fmt.label} · 背景${bgLabel} · ${layers} 个可见图层 · 约 ${formatBytes(estimateExportSize(o))} · 文件名 ${(o.name || exportNameFor(currentDoc(), o.width, o.height))}.${o.fmt.ext}`;
+    return o;
+  }
+
+  /** 切换格式：JPEG 不支持透明，自动落回白色；切回支持透明的格式时恢复用户原本的选择。 */
+  function onExportFormatChange() {
+    const fmt = EXPORT_FORMATS[$("export-format").value] || EXPORT_FORMATS.png;
+    const bg = $("export-bg");
+    const alphaBefore = bg.value;
+    if (!fmt.alpha && bg.value === "transparent") {
+      exportLastAlphaBg = "transparent";
+      bg.value = "white";
+    } else if (fmt.alpha && bg.value === "white" && exportLastAlphaBg === "transparent") {
+      bg.value = "transparent";
+    } else if (fmt.alpha && alphaBefore !== "transparent") {
+      exportLastAlphaBg = alphaBefore;
+    }
+    updateExportForm();
+  }
+
+  function openExportDialog() {
+    const doc = currentDoc();
+    if (!doc || !canvasSize.w || !canvasSize.h) { setSendStatus("没有可导出的画布"); return; }
+    if (!docLayers().some((l) => l.visible && l.src)) { setSendStatus("当前标签页没有可见图层"); return; }
+    $("export-name").value = exportNameFor(doc);
+    exportNameAuto = true;
+    $("export-mask").hidden = false;
+    $("export-confirm").focus();
+    updateExportForm();
+  }
+
+  function closeExportDialog() {
+    $("export-mask").hidden = true;
+    $("export-images")?.focus();
+  }
+
+  function canvasToBlob(canvas, mime, quality) {
+    return new Promise((resolve) => {
+      if (mime === "image/png") { canvas.toBlob(resolve, mime); return; }
+      canvas.toBlob(resolve, mime, quality);
+    });
+  }
+
+  async function downloadBlob(blob, fileName) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = fileName;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  async function saveViaPicker(blob, fileName, fmt) {
+    if (typeof window.showSaveFilePicker !== "function") {
+      throw Object.assign(new Error("当前环境不支持选择保存位置"), { fallback: true });
+    }
+    const handle = await window.showSaveFilePicker({
+      suggestedName: fileName,
+      startIn: "downloads",
+      types: [{ description: `${fmt.label} 图片`, accept: { [fmt.mime]: [`.${fmt.ext}`] } }],
+    });
+    const writable = await handle.createWritable();
+    await writable.write(blob);
+    await writable.close();
+    exportPickedName = handle.name || fileName;
+    $("export-picked").textContent = exportPickedName;
+    return handle.name || fileName;
+  }
+
+  /** 把当前画布组栅格化成一张 canvas（所见即所得：含变换、混合模式、影调滤镜）。 */
+  function rasterizeCanvas(ratio) {
+    if (!stage || !imageLayer || !canvasSize.w) return null;
+    const hidden = [canvasSurface, canvasFrame].filter((n) => n && n.visible());
+    hidden.forEach((n) => n.visible(false));
+    // toCanvas 会把节点的绝对变换烘焙进去：导出前把舞台复位到 0,0 / 100%，导出后再还原。
+    const prev = { x: stage.x(), y: stage.y(), sx: stage.scaleX(), sy: stage.scaleY() };
+    stage.position({ x: 0, y: 0 });
+    stage.scale({ x: 1, y: 1 });
+    let out = null;
+    try {
+      out = imageLayer.toCanvas({ x: 0, y: 0, width: canvasSize.w, height: canvasSize.h, pixelRatio: ratio });
+    } catch { out = null; }
+    stage.position({ x: prev.x, y: prev.y });
+    stage.scale({ x: prev.sx, y: prev.sy });
+    hidden.forEach((n) => n.visible(true));
+    imageLayer.draw();
+    return out;
+  }
+
+  async function runExport() {
+    const o = updateExportForm();
+    const doc = currentDoc();
+    if (!doc) { setSendStatus("没有可导出的画布"); return; }
+    const layers = docLayers().filter((l) => l.visible && l.src);
+    if (!layers.length) { setSendStatus("当前标签页没有可见图层"); return; }
+
+    const canvas = document.createElement("canvas");
+    canvas.width = o.width; canvas.height = o.height;
+    const ctx = canvas.getContext("2d");
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.scale(o.scale, o.scale);
+    // 背景：透明则留空（PNG/WebP 保留 alpha），否则先铺底色。
+    if (o.bg !== "transparent") {
+      ctx.fillStyle = o.bg === "white" ? "#ffffff" : o.bg === "black" ? "#000000" : o.bgColor;
+      ctx.fillRect(0, 0, canvasSize.w, canvasSize.h);
+    }
+    // 交给 Konva 栅格化画布组：变换（旋转/缩放/位置）、混合模式、影调滤镜与画布裁剪都按所见导出。
+    const konvaCanvas = rasterizeCanvas(o.scale);
+    if (konvaCanvas) {
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.drawImage(konvaCanvas, 0, 0, canvas.width, canvas.height);
+    } else {
+      if (layers.some(l=>l.effects)) throw new Error("效果尚未渲染完成，请刷新后重试");
+      // 兜底：没有 Konva 场景时按图层位置直接合成（不含变换与滤镜）。
+      ctx.setTransform(o.scale, 0, 0, o.scale, 0, 0);
+      for (const l of layers) {
+        try {
+          const img = await loadImage(l.src);
+          ctx.save();
+          ctx.globalAlpha = typeof l.opacity === "number" ? l.opacity : 1;
+          ctx.drawImage(img, l.offsetX || 0, l.offsetY || 0, l.width || img.naturalWidth || canvasSize.w, l.height || img.naturalHeight || canvasSize.h);
+          ctx.restore();
+        } catch { /* 单张失败不影响其他层 */ }
+      }
+    }
+
+    const blob = await canvasToBlob(canvas, o.fmt.mime, Math.max(0.4, Math.min(1, o.quality / 100)));
+    if (!blob) { setSendStatus("导出失败：无法生成图片数据"); return; }
+
+    const fileName = `${(o.name || exportNameFor(doc)).replace(/[\\/:*?"<>|]/g, "_").replace(/\.(png|jpe?g|webp)$/i, "")}.${o.fmt.ext}`;
+    $("export-confirm").disabled = true;
+    try {
+      let saved = false;
+      if (o.location === "picker") {
+        try {
+          const name = await saveViaPicker(blob, fileName, o.fmt);
+          setSendStatus(`已保存 ${name}（${o.width}×${o.height} · ${o.fmt.label} · ${formatBytes(blob.size)}）`);
+          saved = true;
+        } catch (err) {
+          if (err?.name === "AbortError") { setSendStatus("已取消保存"); return; }
+          setSendStatus(`无法写入所选位置（${err.message}），已改为浏览器下载`);
+        }
+      }
+      if (!saved) {
+        await downloadBlob(blob, fileName);
+        setSendStatus(`已导出 ${fileName}（${o.width}×${o.height} · ${o.fmt.label} · ${formatBytes(blob.size)}）`);
+      }
+      closeExportDialog();
+    } finally {
+      $("export-confirm").disabled = false;
+    }
+  }
+
+  // ---- 底部对话框：把「选区 + 操作图层 + 意图」交给 Agent，取图/生成方式由 Agent 判断 ----
+  function setSendStatus(text) { $("send-status").textContent = text; }
+
+  function updateTargetLabel() {
+    const raster=$("layer-raster"),target=findLayer(selectedIndex);
+    $("layer-file-tools").hidden=standalone;
+    $("layer-import").disabled=!currentDoc();
+    raster.disabled=target?.format!=="svg"||!!target.locked||!!target.effects?.original;
+    raster.title=target?.format!=="svg"?"请选择 SVG 图层":target.locked?"请先解锁图层":target.effects?.original?"请先解除智能对象保护":"转为 PNG 并保存原始图和 SVG 源文件";
+    const doc = currentDoc();
+    const layers = docLayers();
+    const sel = selectedIndex != null ? findLayer(selectedIndex) : null;
+    const parts = [];
+    if (doc) parts.push(`标签页「${doc.tabLabel ? `${doc.tabLabel} · ` : ""}${doc.name}」`);
+    if (layers.length) parts.push(doc?.kind === "stack" ? `分层图 ${layers.length} 层` : "单图");
+    if (sel) parts.push(`选中 ${sel.name}`);
+    if (["rect", "poly", "free"].includes(tool)) parts.push(TOOL_NAMES[tool]);
+    $("edit-target").textContent = parts.length ? parts.join(" · ") : "选择图层或圈选区域后，在下方描述修改要求";
+  }
+
+  /** 操作图层：优先选中层；未选中则取标签页最上层（视觉上最前面的那一层）。 */
+  function targetLayer() {
+    const sel = selectedIndex != null ? findLayer(selectedIndex) : null;
+    if (sel) return sel;
+    return docLayers().at(-1) || null;
+  }
+
+  /** 图层 PNG 的绝对路径：Agent 可以直接读这张图当参考。 */
+  function layerPath(layer) {
+    if (!layer?.fileName || !state?.directory) return null;
+    return `${String(state.directory).replace(/\/+$/, "")}/${layer.fileName}`;
+  }
+
+  /**
+   * 组装发到 Agent 会话的修改请求。
+   * 局部修改靠两件事定位：选区在画布内的坐标 + 被操作图层的 PNG（带绝对路径）。
+   * 取哪张图当参考（单图 / 每层 / 合并单图）与生成方式都由 Agent 判断，所以这里只陈述事实 + 工具入口。
+   */
+  function buildEditMessage(text) {
+    const doc = currentDoc();
+    const layers = docLayers();
+    const layer = targetLayer();
+    const region = regionForMessage();
+    const dir = state?.directory || null;
+    const q = (v) => JSON.stringify(v);
+    const out = [];
+
+    out.push("[位图局部修改] 这是真实改图请求：请调用工具取图、生成并回写，不要只回复文字说明。");
+    out.push(`画布：标签页「${doc?.tabLabel ? `${doc.tabLabel} · ` : ""}${doc?.name || "位图画布"}」${doc?.width || "?"}×${doc?.height || "?"}（${doc?.kind === "stack" ? `分层图 ${doc?.layerCount ?? layers.length} 层` : "单图"}）；sessionHash=${sessionHash}；projectId=${doc?.projectId || "无"}；documentId=${doc?.id || "无"}；会话目录 ${dir || "未知"}。`);
+
+    out.push("");
+    if (region) {
+      const b = region.bbox;
+      out.push(`【选区 · 最重要】${region.type === "rect" ? "矩形" : region.type === "polygon" ? "多边形" : "手绘轮廓"}${b ? ` · 画布内 x=${b.x} y=${b.y} w=${b.width} h=${b.height}` : ""}（左上角原点，单位 px）`);
+      if (region.type === "rect") out.push(`  region = ${q({ type: "rect", x: region.x, y: region.y, width: region.width, height: region.height })}`);
+      else out.push(`  轮廓点 ${region.points.length} 个（按顺序连接闭合，不要用外接矩形替代）：${q(region.points)}`);
+    } else {
+      out.push("【选区】本次没有选区，按整张画布处理。");
+    }
+
+    out.push("");
+    if (layer) {
+      const abs = layerPath(layer);
+      out.push(`【操作图层 · 最重要】「${layer.name}」index=${layer.index}，${layer.width || "?"}×${layer.height || "?"}，画布内偏移 (${layer.offsetX || 0}, ${layer.offsetY || 0})。`);
+      out.push(abs ? `  PNG 文件：${abs}　修改只影响这一层，可直接读这张图作为参考。` : "  该层图片已内联在状态中（无本地路径）。");
+      if (region?.bbox) {
+        const ox = layer.offsetX || 0, oy = layer.offsetY || 0;
+        out.push(`  选区换算到该层像素坐标约 (${Math.round(region.bbox.x - ox)}, ${Math.round(region.bbox.y - oy)}) ${Math.round(region.bbox.width)}×${Math.round(region.bbox.height)}。`);
+      }
+    } else {
+      out.push("【操作图层】当前标签页没有可操作图层。");
+    }
+
+    const vTarget = vecTargetForMessage();
+    if (vTarget) {
+      out.push("");
+      out.push("【本次修改目标 · 最重要】用户用「对象选择」箭头在画布上点选了一个图形，只改这一个元素，同层其他图形不要动。");
+      out.push(`  目标元素：图层 index=${vTarget.layerIndex}，elementId=${q(vTarget.elementId)}，类型=${vTarget.tag}${vTarget.bbox ? `，包围盒 x=${vTarget.bbox.x} y=${vTarget.bbox.y} w=${vTarget.bbox.width} h=${vTarget.bbox.height}` : ""}${vTarget.text ? `，文字内容「${vTarget.text}」` : ""}。`);
+      out.push(`  做法：先 list_vector_elements({ index: ${vTarget.layerIndex} }) 确认 elementId，再改这一个元素——`);
+      out.push(`    改颜色/几何：update_vector_element({ index: ${vTarget.layerIndex}, elementId: ${q(vTarget.elementId)}, fill|stroke|strokeWidth|opacity|x|y|width|height… })`);
+      out.push(`    移动：move_vector_element({ index: ${vTarget.layerIndex}, elementId: ${q(vTarget.elementId)}, dx, dy })；删除：delete_vector_element({ index, elementId })`);
+      out.push("  不要用 write_layer_svg 整层重写，也不要动同层的其他图形；改完仍在内存草稿里，需要落盘时提醒我 Ctrl+S（save_bitmap_documents）。");
+    }
+
+    out.push("");
+    const layerList = layers
+      .map((l, i) => `#${i + 1}「${l.name}」index=${l.index}${l.locked ? "，已锁定" : ""}${!l.visible ? "，已隐藏" : ""} → ${layerPath(l) || "（无本地路径）"}`)
+      .join("\n  ");
+    out.push(`【图层栈】共 ${layers.length} 个 PNG（从底到顶）：\n  ${layerList || "无"}`);
+    out.push("图层数量恒等于 PNG 数：不要虚增或删除图层，除非我明确要求拆图。");
+
+    out.push("");
+    out.push(`【用户要求】${text}`);
+
+    out.push("");
+    out.push(`【参考图 · 由你判断该取哪一种】get_bitmap_image({ sessionHash, documentId: ${q(doc?.id || null)}, mode })`);
+    out.push(`  - 只改这一层、只要这一层当参考 → mode:"layer", layerIndex:${layer?.index ?? "?"}`);
+    out.push('  - 要看整张成品（分层图所有可见层合并后的单图）→ mode:"merged"');
+    out.push('  - 要每层各自作为参考（多图参考 / 逐层理解）→ mode:"layers"');
+    out.push('  - 单图标签页就取那张图 → mode:"single"；拿不准 → mode:"auto"（单图给图、分层图给合并图）');
+    out.push("  返回里带本地绝对路径，可直接作为 Seedream 的参考图。");
+
+    out.push("");
+    out.push('【生成】generate_bitmap({ tool, prompt, referenceIndexes, resultKind, replaceIndex })：tool 与 resultKind 由你决定——参考图 1 张用 image_to_image、多张用 multi_image_fusion、纯提示词用 text_to_image；需要拆成多层用 resultKind:"layer-stack"。');
+
+    out.push("【改完怎么回写】");
+    out.push(`  - 只改了一层：replace_layer_image({ index:${layer?.index ?? "?"}, sourcePath:"<新图绝对路径>" }) —— 图层 index、数量、标签页与叠加位置都不变。`);
+    out.push("  - 结果是新的独立图片：import_bitmap_images({ images:[{ name, dataUrl }] }) 作为新标签页打开；多张拆图一并导入。");
+    out.push("  - 想把分层图固化成单图（新增一张，不动原层）：merge_layers_to_single({ documentId })。");
+    out.push("  - 画布：resize_canvas({ documentId, width, height, syncLayers }) / crop_canvas({ documentId, x, y, width, height })。");
+    out.push("");
+    out.push("【图层编辑 · 需要时用】");
+    out.push("  - 移动 / 旋转 / 缩放：set_layer_transform({ index, x, y, rotation, scaleX, scaleY }) —— rotation 绕图层中心（度，正数顺时针），scale 也绕中心；reset:true 复位。");
+    out.push("  - 混合模式：set_layer_blend({ index, mode }) —— multiply / screen / overlay / soft-light / color-dodge …");
+    out.push("  - 影调与效果：set_layer_adjustments({ index, adjustments:{ brightness, contrast, saturation, hue, gamma, levels:{black,white,gamma}, curves:[[x,y],…], invert, grayscale, blur, sharpen } })");
+    out.push("  - 重置：reset_layer_effects({ index })。以上都是非破坏性的，随时可改；crop_canvas / resize_canvas(syncLayers) 会把它们烘焙进像素并清空。");
+    out.push("【可用工具】describe_bitmap_tools（场景索引与调用链，拿不准先用它）· list_bitmap_pages · get_bitmap_image · replace_layer_image · import_bitmap_images · merge_layers_to_single · resize_canvas · crop_canvas · set_layer_transform · set_layer_blend · set_layer_adjustments · reset_layer_effects · list_vector_elements · update_vector_element · move_vector_element · add_vector_element · delete_vector_element · write_layer_svg · save_bitmap_documents");
+    return out.join("\n");
+  }
+
+  /** 生成入口：把「选区坐标 + 操作图层 PNG + 意图」投递到 Agent 会话。 */
+  async function sendEdit() {
+    if (sending) return;
+    const text = $("prompt").value.trim();
+    if (!text) { setSendStatus("请先写提示词"); return; }
+    const message = buildEditMessage(text);
+    if (standalone) {
+      $("prompt").value = message;
+      setSendStatus("独立预览不调用 API：已生成完整提示词，可复制到 Qoder 会话发送");
+      try { await navigator.clipboard?.writeText(message); } catch { /* 忽略剪贴板权限 */ }
+      return;
+    }
+    await sendToAgent(message);
+  }
+
+  /** 投递到 Agent 会话；宿主不支持时保留完整提示词让用户手动发送。 */
+  async function sendToAgent(message) {
+    const region = regionForMessage();
+    const doc = currentDoc();
+    const layer = targetLayer();
+    sending = true;
+    $("send").disabled = true;
+    setSendStatus("正在把选区与操作图层发送到会话…");
+    try {
+      if (hostCapabilities.updateModelContext) {
+        await request("ui/update-model-context", {
+          content: [{
+            type: "text",
+            text: vecTargetForMessage()
+              ? `对象选择：图层元素 ${vecTargetForMessage().tag}（elementId=${vecTargetForMessage().elementId}）`
+              : region
+              ? `位图局部修改 · ${region.type === "freehand" ? "手绘轮廓" : region.type === "polygon" ? "多边形选区" : "矩形选区"} · ${doc?.name || "画布"}`
+              : `位图画布：${doc?.name || "无"} ${doc?.width || "?"}×${doc?.height || "?"}`,
+            _meta: { "qoder/title": "位图选区", "qoder/group": { title: "Seedream 位图修改" } },
+          }],
+          structuredContent: {
+            plugin: "seedream-bitmap-workbench", sessionHash,
+            projectId: doc?.projectId || null, documentId: doc?.id || null, documentKind: doc?.kind || null,
+            layerIndexes: doc?.layerIndexes || [], layerCount: docLayers().length,
+            selectedIndex, region,
+            targetLayer: layer ? { index: layer.index, name: layer.name, path: layerPath(layer) } : null,
+            ...(vecTargetForMessage() ? { editMode: "element", vectorTarget: vecTargetForMessage() } : {}),
+            imageTools: ["list_bitmap_pages", "get_bitmap_image", "replace_layer_image"],
+            layerTools: ["set_layer_transform", "set_layer_blend", "set_layer_adjustments", "reset_layer_effects"],
+            vectorTools: ["list_vector_elements", "update_vector_element", "move_vector_element", "add_vector_element", "delete_vector_element", "write_layer_svg"],
+          },
+        }, 12000);
+      }
+      if (!hostCapabilities.message) throw new Error("宿主不支持直接发送到会话");
+      await request("ui/message", {
+        role: "user", content: [{ type: "text", text: message }],
+        _meta: { "qoder/message": { target: "active", send: true } },
+      }, 12000);
+      setSendStatus("已发送到会话：Agent 自行判断参考图粒度，改完只替换该图层。");
+      $("prompt").value = "";
+    } catch (err) {
+      $("prompt").value = message;
+      setSendStatus(`发送失败：${err.message}；完整提示词已留在输入框，可手动发送。`);
+    } finally {
+      sending = false;
+      $("send").disabled = false;
+    }
+  }
+
+  // ---- 状态应用与面板 ----
+  function applyState(s) {
+    ++refreshId; refreshing = false;
+    const prevDoc = activeDocId;
+    const prevSession = sessionHash;
+    state = s;
+    renderFolderState(s);
+    // 矢量模型以服务端 SVG 为唯一来源：每次整份状态回来都重解析（保存 / 撤销后模型会变）
+    vecModels.clear();
+    sessionHash = s.workspaceMode ? s.sessionHash : s.sessionHash || sessionHash;
+    const docs = s.documents || [];
+    activeDocId = docs.some((d) => d.id === s.activeDocumentId) ? s.activeDocumentId : (docs[0]?.id || null);
+    selectedIndex = typeof s.selected === "number" ? s.selected : null;
+    if(tool==="brush" && maskTarget){
+      if(prevDoc!==activeDocId || prevSession!==sessionHash || !findLayer(maskTarget.index) || (maskTarget.id && !findLayer(maskTarget.index).effects?.adjustments?.some(a=>a.id===maskTarget.id)))setTool(null);
+      else selectedIndex=maskTarget.index;
+    }
+    if (prevDoc !== activeDocId || prevSession !== sessionHash || selectedIndex == null) {
+      flatten = false;
+    }
+    if (prevDoc !== activeDocId || prevSession !== sessionHash) {
+      teardownPaint(); layerDrag = null; vecDrag = null;
+      clearVectorSelection(true);
+      selection = null; drawing = false;
+      // 换了标签页：未落笔的文字属于旧图层，直接丢弃，避免写到别的标签页上
+      if (text.items.length) {
+        text.items = []; text.sel = null; text.drag = null;
+        $("text-bar").hidden = true;
+        text.group?.destroyChildren();
+      }
+    }
+    if(s.revisionApplied){ selection=null; drawing=false; clearVectorSelection(true); }
+    const region = s.selection?.documentId === activeDocId && s.selection.region;
+    if (region && !drawing) {
+      const {x,y,width,height} = region;
+      selection = region.type === "rect"
+        ? {kind:"rect",points:[[x,y],[x+width,y+height]],bbox:{x,y,width,height},closed:true}
+        : {kind:region.type === "polygon" ? "poly" : "free",points:region.points || [],bbox:region.bbox,closed:true};
+    }
+    if(s.workspaceMode==="folder" && !stage)ensureStage();
+    if (s.view && stage) {
+      stage.position({ x: s.view.panX || 0, y: s.view.panY || 0 });
+      stage.scale({ x: s.view.zoom || 1, y: s.view.zoom || 1 });
+    }
+    renderTabs();
+    const rendering = renderLayers();
+    if ((prevDoc !== activeDocId || prevSession !== sessionHash) && !s.view?.restored && !standalone) {
+      const target = activeDocId;
+      rendering.then(() => { if (target === activeDocId && state === s) fitView(); });
+    }
+    renderPanel();
+    renderSessions();
+    const doc = currentDoc();
+    $("status-dimensions").textContent = `${docs.length} 标签页 · ${s.layers?.length || 0} 图层`;
+    $("tool-label").textContent = tool ? TOOL_NAMES[tool] : `选择图层 · ${doc?.kind === "stack" ? "叠加模式" : "浏览模式"}`;
+    if(tool==="brush" && maskTarget)$("tool-label").textContent=maskTarget.id?"调整层蒙版":"蒙版画笔";
+    renderCanvasInfo();
+    if (!tool && selectedIndex != null && layerNodes.has(selectedIndex)) transformer.nodes([layerNodes.get(selectedIndex)]);
+    $("notice").hidden = !(s.warnings && s.warnings.length);
+    $("notice").textContent = s.warnings?.join("；") || "";
+    updateTargetLabel();
+    updateHistoryButtons();
+    updateMergeButton();
+  }
+
+  function renderTabs() {
+    $("fx-tools").hidden = $("library-open").hidden = $("versions-open").hidden = standalone;
+    $("manage-tabs").hidden = $("new-tab").hidden = standalone;
+    const box = $("doc-tabs");
+    box.replaceChildren();
+    const docs = state?.documents || [];
+    if (!docs.length) {
+      const span = document.createElement("span");
+      span.className = "doc-title";
+      span.textContent = "位图画布";
+      box.appendChild(span);
+    }
+    for (const d of docs) {
+      const wrap = document.createElement("div");
+      wrap.className = `doc-tab${d.id === activeDocId ? " active" : ""}`;
+      const btn = document.createElement("button");
+      btn.className = "doc-title";
+      btn.dataset.docId = d.id;
+      btn.setAttribute("role", "tab");
+      btn.setAttribute("aria-selected", String(d.id === activeDocId));
+      btn.title = (d.kind === "stack"
+        ? `分层叠加：${d.layerCount} 个图层${d.unsaved ? "（有未保存的矢量图层：Ctrl+S 存成 .svg）" : ""}`
+        : `独立图片（组图标签页）${d.unsaved ? "（未保存：Ctrl+S 存成 .svg）" : ""}`)
+        + (d.width && d.height ? ` · 画布 ${d.width}×${d.height}` : "");
+      const tag = document.createElement("span"); tag.className = "tab-tag"; tag.textContent = d.tabLabel || String.fromCharCode(65 + docs.indexOf(d));
+      btn.append(tag);
+      if (d.unsaved) {
+        // 内存模式：内容还没落到磁盘，标签上挂一个 *（Ctrl+S 后消失）
+        const star = document.createElement("span");
+        star.className = "tab-dirty";
+        star.textContent = "*";
+        star.title = "有未保存的矢量图层：Ctrl+S 存成 .svg";
+        btn.append(star);
+      }
+      const name = document.createElement("span"); name.className = "tab-name"; name.textContent = d.name;
+      const kind = document.createElement("span"); kind.className = "tab-kind";
+      kind.textContent = d.kind === "stack" ? `${d.layerCount} 层` : "单图";
+      btn.append(name, kind);
+      // 关闭标签页：放在标签右侧，独立按钮（不嵌套在标签按钮里，避免点击冲突）。
+      const close = document.createElement("button");
+      close.className = "tab-close";
+      close.dataset.closeDoc = d.id;
+      close.setAttribute("aria-label", `关闭标签页 ${d.name}`);
+      close.title = `关闭标签页「${d.tabLabel ? `${d.tabLabel} · ` : ""}${d.name}」：PNG 文件保留在会话目录，可用 close_bitmap_document {restore:true} 恢复`;
+      close.innerHTML = '<svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2 2l6 6M8 2l-6 6"/></svg>';
+      wrap.append(btn, close);
+      box.appendChild(wrap);
+    }
+    const meta = document.createElement("span");
+    meta.className = "doc-meta";
+    meta.textContent = `${docs.length} 标签页 · ${state?.layers?.length || 0} 张图`;
+    box.appendChild(meta);
+  }
+
+  /** 关闭标签页：宿主态交给 close_bitmap_document（归档、PNG 保留可恢复）；独立预览只从内存移除。 */
+  const projects = $("projects");
+  let projectBusy = false;
+  async function projectAction(fn) {
+    if (projectBusy) return;
+    projectBusy = true;
+    $("project-error").textContent = "";
+    try {
+      await fn();
+      if (projects.open) renderProjects();
+    } catch (err) { $("project-progress").textContent = ""; $("project-error").textContent = err.message; }
+    finally { projectBusy = false; }
+  }
+  async function changeProject(args) {
+    if (args.action === "create" && text.items.length) await bakeTexts({reason:"switch-doc"});
+    const r = await callTool("manage_bitmap_project",args);
+    applyState(r.structuredContent);
+  }
+  function renderProjects() {
+    const docs = state?.documents || [];
+    $("project-export").disabled = !currentDoc();
+    const list = $("project-list");
+    list.replaceChildren();
+    $("project-heading").textContent = "会话 " + (sessionHash?.slice(0,8) || "未命名") + "  /  " + docs.length + " 个标签页";
+    function button(row,label,action,disabled=false) {
+      const b = document.createElement("button");
+      b.textContent = label;
+      b.disabled = disabled;
+      b.onclick = () => projectAction(action);
+      row.append(b);
+    }
+    docs.forEach((d,i) => {
+      const row = document.createElement("div");
+      row.className = "project-row" + (d.id === activeDocId ? " active" : "");
+      const name = document.createElement("input");
+      name.className = "project-name"; name.value = d.name; name.maxLength = 80;
+      name.setAttribute("aria-label",d.tabLabel + " 项目名称");
+      const info = document.createElement("small");
+      info.textContent = (d.kind === "single" ? "单图" : d.layerCount + " 层") + " · " + d.width + "×" + d.height;
+      row.append(d.tabLabel + (d.unsaved ? " *" : ""),name,info);
+      const rename = () => changeProject({action:"rename",documentId:d.id,name:name.value});
+      name.onkeydown = e => { if (e.key === "Enter") projectAction(rename); };
+      button(row,"改名",rename);
+      button(row,"↑",()=>changeProject({action:"move",documentId:d.id,position:i}),!i);
+      button(row,"↓",()=>changeProject({action:"move",documentId:d.id,position:i+2}),i===docs.length-1);
+      button(row,d.id === activeDocId ? "当前" : "打开",async()=>{await selectDocument(d.id); projects.close();});
+      button(row,d.unsaved ? "保存并归档" : "归档",()=>closeDocumentTab(d.id));
+      list.append(row);
+    });
+    const closed = state?.archivedDocuments || [];
+    if (closed.length) {
+      const h = document.createElement("h3"); h.textContent = "已归档"; list.append(h);
+      for (const d of closed) {
+        const row = document.createElement("div"); row.className = "project-row";
+        const label = document.createElement("span"); label.className = "project-name";
+        label.textContent = d.name + " · " + d.layerCount + " 层"; row.append(label);
+        button(row,"恢复",async()=>{
+          const r = await callTool("close_bitmap_document",{documentId:d.id,restore:true});
+          applyState(r.structuredContent);
+        });
+        list.append(row);
+      }
+    }
+  }
+  function openProjects() {
+    $("project-progress").textContent = "";
+    $("project-error").textContent = "";
+    $("project-name").value = "项目 " + ((state?.documents?.length || 0)+1);
+    $("project-width").value = currentDoc()?.width || 1920;
+    $("project-height").value = currentDoc()?.height || 1080;
+    renderProjects(); projects.showModal(); $("project-name").select();
+  }
+  $("new-tab").onclick = $("manage-tabs").onclick = openProjects;
+  $("projects-close").onclick = () => projects.close();
+  $("project-form").onsubmit = e => {
+    e.preventDefault();
+    projectAction(async()=>{
+      await changeProject({action:"create",name:$("project-name").value,
+        width:$("project-width").valueAsNumber,height:$("project-height").valueAsNumber});
+      projects.close();
+    });
+  };
+
+  // Self-contained snapshot of one tab. No local paths, session credentials or other tabs.
+  function portableSnapshot(s) {
+    const doc = s.documents.find(d=>d.id===s.activeDocumentId);
+    if (!doc || !doc.layerIndexes.length) throw new Error("请先打开要导出的标签页");
+    const layers = doc.layerIndexes.map(index=>{
+      const l = s.layers.find(item=>item.index===index);
+      if (!l || (l.format==="svg" ? !l.svg : !l.src?.includes(";base64,")))
+        throw new Error("图层未加载完整，请先刷新工作台");
+      const {name,visible,locked,opacity,offsetX,offsetY,rotation,scaleX,scaleY,blend,adjustments}=l;
+      return {name,visible,locked,opacity,offsetX,offsetY,rotation,scaleX,scaleY,blend,adjustments,effects:l.effects||null,
+        ...(l.format==="svg" ? {format:"svg",svg:l.svg} : {format:"bitmap",base64:l.src.split(",")[1]})};
+    });
+    return {format:"SeedreamKit.project",version:1,name:doc.name,width:doc.width,height:doc.height,
+      selected:doc.layerIndexes.indexOf(s.selected),layers};
+  }
+
+  async function exportProjectFile() {
+    const target = currentDoc();
+    if (!target) throw new Error("请先选择标签页");
+    if (!target.width || !target.height || target.width>16384 || target.height>16384 || target.width*target.height>64000000) throw new Error("当前画布尺寸不支持项目备份");
+    const fileName = target.name.replace(/[\\/:*?"<>|]/g,"-").slice(0,72)+".seedream.json";
+    let handle;
+    if (typeof window.showSaveFilePicker==="function") {
+      try {
+        handle=await window.showSaveFilePicker({suggestedName:fileName,types:[{description:"SeedreamKit 项目",accept:{"application/json":[".json"]}}]});
+      } catch (e) { if (e.name==="AbortError") return; if (!["SecurityError","NotAllowedError"].includes(e.name)) throw e; }
+    }
+    $("project-progress").textContent="正在读取当前标签页…";
+    if (text.items.length) await bakeTexts({reason:"save"});
+    const snapshot=(await callTool("get_bitmap_state")).structuredContent;
+    if (snapshot.activeDocumentId!==target.id || snapshot.sessionHash!==sessionHash) throw new Error("标签页已切换，请重新导出");
+    for(const i of target.layerIndexes){
+      const l=snapshot.layers.find(l=>l.index===i);
+      const source=l?.effects?.original;
+      if(!source) continue;
+      let offset=0;
+      const chunks=[];
+      do {
+        const r=await rpcTool("read_bitmap_chunk",{sessionHash,index:i,original:true,stamp:source.asset,offset});
+        chunks.push(r.structuredContent.data);
+        offset=r.structuredContent.next;
+      } while(offset!=null);
+      const base64=chunks.join("");
+      l.effects.original=source.format==="svg"?
+        {format:"svg",svg:new TextDecoder().decode(Uint8Array.from(atob(base64),c=>c.charCodeAt(0)))}:
+        {format:"bitmap",base64};
+    }
+    const file=portableSnapshot(snapshot);
+    if (snapshot.warnings?.some(w=>w.includes("读取失败"))) {
+      const failed=snapshot.layers.filter(l=>target.layerIndexes.includes(l.index)&&!l.src&&!l.svg);
+      if (failed.length) throw new Error("请先恢复缺少的图层文件");
+    }
+    const pixels=snapshot.layers.filter(l=>target.layerIndexes.includes(l.index)).reduce((sum,l)=>{
+      if(l.width>16384 || l.height>16384 || l.width*l.height>64000000) throw new Error("图层尺寸超过备份上限");
+      return sum+l.width*l.height;
+    },0);
+    if (pixels>256000000) throw new Error("图层总像素超过备份上限");
+    const blob=new Blob([JSON.stringify(file)],{type:"application/json"});
+    if (blob.size>128*1024*1024 || file.layers.length>256) throw new Error("超出项目上限（128 MB、256 个图层）");
+    if (handle) {
+      const stream=await handle.createWritable();
+      try { await stream.write(blob); await stream.close(); }
+      catch (err) { await stream.abort().catch(()=>{}); throw err; }
+    } else await downloadBlob(blob,fileName);
+    $("project-progress").textContent=(handle?"已保存 ":"已请求下载，请确认文件已保存 ")+(handle?.name||fileName)+" · "+file.layers.length+" 层";
+  }
+
+  async function importProjectFile(file) {
+    if (!file || file.size>128*1024*1024) throw new Error("请选择不超过 128 MB 的项目 JSON");
+    const raw=(await file.text()).replace(/^\uFEFF/,"");
+    let project;
+    try { project=JSON.parse(raw); } catch { throw new Error("无法读取 JSON，请检查文件是否完整"); }
+    if (text.items.length) await bakeTexts({reason:"switch-doc"});
+    if (project?.format==="SeedreamKit.project") {
+      const uploadId=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,"0")).join("");
+      const hash=sessionHash;
+      let result;
+      for (let offset=0;offset<raw.length;) {
+        const data=raw.slice(offset,offset+131072);
+        const last=offset+data.length===raw.length;
+        $("project-progress").textContent=last?"正在校验并恢复图层…":"正在导入 "+Math.floor(offset/raw.length*100)+"%";
+        result=await request("tools/call",{name:"import_project_chunk",arguments:{
+          ...(hash?{sessionHash:hash}:{}),uploadId,offset,data,last}},last?120000:15000);
+        if (result?.isError) throw new Error(result.content?.[0]?.text || "项目导入失败");
+        offset+=data.length;
+      }
+      const restored=result.structuredContent;
+      const r=await rpcTool("get_bitmap_state",{sessionHash:restored.sessionHash});
+      await loadPixels(r.structuredContent);
+      applyState(r.structuredContent);
+      setSendStatus("项目已导入为新标签页，原项目未被覆盖");
+    } else if (Array.isArray(project?.images) && /^[a-f0-9]{64}$/i.test(project.sessionHash)) {
+      // Legacy registries are pointers, never trust the paths inside the selected JSON.
+      const hash=project.sessionHash.toLowerCase();
+      const local=(await rpcTool("get_bitmap_state",{sessionHash:hash})).structuredContent;
+      if (!local?.documents?.length || local.warnings?.some(w=>w.includes("读取失败")))
+        throw new Error("原会话文件缺失。旧 images.json 只有索引，需要原图目录或完整项目 JSON。");
+      const r=await rpcTool("select_bitmap_session",{sessionHash:hash});
+      await loadPixels(r.structuredContent);
+      applyState(r.structuredContent);
+      setSendStatus("已重新连接本机原会话，可选择标签页导出独立备份");
+    } else throw new Error("请选择 SeedreamKit 项目 JSON 或原会话的 images.json");
+    projects.close();
+  }
+  $("project-export").onclick=()=>projectAction(exportProjectFile);
+  $("project-import").onclick=()=>{ if (!projectBusy) $("project-file").click(); };
+  $("project-file").onchange=e=>{
+    const file=e.target.files?.[0]; e.target.value="";
+    if (file) projectAction(()=>importProjectFile(file));
+  };
+
+  async function closeDocumentTab(id) {
+    const docs = state?.documents || [];
+    const doc = docs.find((d) => d.id === id);
+    if (!doc) return;
+    const label = `${doc.tabLabel ? `${doc.tabLabel} · ` : ""}${doc.name}`;
+    if (standalone) {
+      const left = docs.filter((d) => d.id !== id);
+      state.documents = left;
+      state.activeDocumentId = left[0]?.id || null;
+      selectedIndex = null; selection = null;
+      applyState(state); fitView();
+      setSendStatus(`已关闭标签页「${label}」（独立预览只在视图里移除，未写盘）`);
+      return;
+    }
+    try {
+      if (id === activeDocId && text.items.length) await bakeTexts({reason:"switch-doc"});
+      const r = await callTool("close_bitmap_document", { documentId: id });
+      if (r?.structuredContent) { applyState(r.structuredContent); fitView(); }
+      const closed = r?.closed?.closed ?? doc.layerCount;
+      setSendStatus(`已关闭标签页「${label}」：${closed} 个图层已归档，可在标签页管理中恢复`);
+    } catch (e) { if (projects.open) throw e; setSendStatus(`关闭失败：${e.message}`); }
+  }
+
+  /**
+   * Ctrl+S：把内存里的矢量草稿落成 .svg（位图图层本来就是即时落盘的）。
+   * 先把手上没落笔的文字写进图层，再让服务端统一写盘——否则刚打的字会漏存。
+   */
+  async function saveDocuments(quiet = false) {
+    if (standalone) {
+      setSendStatus("独立预览不写盘：用「导出图片」拿像素，或在宿主里打开工作台再保存");
+      return;
+    }
+    if (text.items.length) await bakeTexts({ reason: "save" });
+    try {
+      const r = await callTool("save_bitmap_documents", {documentId: activeDocId});
+      const res = r?.structuredContent?.saved;
+      if (r?.structuredContent) applyState(r.structuredContent);
+      const saved = res?.saved || [];
+      if (saved.length) {
+        const bytes = saved.reduce((n, s) => n + (s.bytes || 0), 0);
+        setSendStatus(`已保存 ${saved.length} 个矢量图层到磁盘（${Math.round(bytes / 1024)}KB）：${saved.map((s) => s.fileName).join("、")}`);
+      } else if (!quiet) {
+        setSendStatus("没有未保存的矢量图层（位图图层落笔即写盘）");
+      }
+    } catch (e) { setSendStatus(`保存失败：${e.message}`); }
+  }
+
+  async function selectDocument(id) {
+    if (!id || id === activeDocId) return;
+    // 切标签页前先把手上的文字落笔（此时活动标签页还是旧的）
+    if (text.items.length) await bakeTexts({ reason: "switch-doc" });
+    if (standalone) {
+      activeDocId = id;
+      selectedIndex = null;
+      selection = null;
+      renderTabs(); renderLayers(); renderPanel(); renderCanvasInfo();
+      $("tool-label").textContent = tool ? TOOL_NAMES[tool] : `选择图层 · ${currentDoc()?.kind === "stack" ? "叠加模式" : "浏览模式"}`;
+      updateTargetLabel();
+      fitView();
+      return;
+    }
+    const r = await callTool("select_bitmap_document", { documentId: id });
+    if (r?.structuredContent) applyState(r.structuredContent);
+  }
+
+  function selectLayer(index) {
+    selectedIndex = index;
+    if (flatten) syncVisibility(false);
+    const node = layerNodes.get(index);
+    transformer.nodes(node ? [node] : []);
+    uiLayer.batchDraw();
+    // Keep the same DOM target through both clicks of a double-click.
+    for (const row of $("layers").querySelectorAll(".layer-row")) {
+      const l = findLayer(Number(row.dataset.index));
+      if (!l) continue;
+      row.classList.toggle("selected",l.index === index);
+      row.classList.toggle("is-hidden",!layerShown(l));
+      row.querySelector(".layer-dot").hidden = l.index !== index;
+      if (flatten) row.querySelector(".layer-report span").textContent = l.visible && !layerShown(l) ? "单层预览中暂隐" : "";
+    }
+    updateTargetLabel();
+    saveView();
+    // 落笔工具下换图层＝换落笔目标（旧会话的未提交笔触直接丢弃）
+    if(tool==="brush" && maskTarget && maskTarget.index!==index) setTool(null);
+    if (PAINT_TOOLS.includes(tool) && paint.session?.index !== index) {
+      preparePaint().catch((e) => setSendStatus(`切换落笔目标失败：${e.message}`));
+    }
+  }
+
+  const round2 = (v) => Math.round((Number(v) || 1) * 100) / 100;
+
+  const ADJ_LABELS = {
+    brightness: "亮度", contrast: "对比度", saturation: "饱和度", hue: "色相",
+    gamma: "伽马", invert: "反相", grayscale: "去色", blur: "模糊", sharpen: "锐化",
+    levels: "色阶", curves: "曲线",
+  };
+  function adjustmentLabels(adj) {
+    return Object.keys(adj || {}).map((k) => ADJ_LABELS[k] || k);
+  }
+
+  function renderPanel() {
+    const list = $("layers");
+    $("flatten-toggle").setAttribute("aria-pressed", String(flatten));
+    $("flatten-toggle").textContent = flatten ? "退出单层预览" : "仅显示当前层";
+    list.replaceChildren();
+    const layers = docLayers();
+    $("layer-count").textContent = `${layers.length} 个图层`;
+    if (!layers.length) {
+      const empty = document.createElement("div");
+      empty.className = "empty-layers";
+      empty.innerHTML = "<strong>暂无图层</strong><span>图层由 PNG 图数决定<br>生成图片后自动出现</span>";
+      list.appendChild(empty);
+      return;
+    }
+    // 面板按画图软件习惯自顶向下排列：最上层在最前；docLayers() 是底→顶的叠加顺序。
+    // 这样「上移」按钮朝顶层方向走，行也朝上走，与画面叠放顺序一致。
+    const total = layers.length;
+    layers.slice().reverse().forEach((l, rev) => {
+      const z = total - rev;                 // 1 = 最底层，total = 最顶层
+      const row = document.createElement("div");
+      row.className = `layer-row${l.index === selectedIndex ? " selected" : ""}${!layerShown(l) ? " is-hidden" : ""}`;
+      row.dataset.index = String(l.index);
+      const dragType = "application/x-seedream-layer";
+      row.addEventListener("dragstart", e => {
+        e.dataTransfer.effectAllowed = "move";
+        e.dataTransfer.setData(dragType, JSON.stringify([sessionHash, activeDocId, l.index]));
+      });
+      row.addEventListener("dragover", e => {
+        if (!e.dataTransfer.types.includes(dragType)) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "move";
+        row.style.outline = "1px solid currentColor";
+      });
+      row.addEventListener("dragleave", () => { row.style.outline = ""; });
+      row.addEventListener("drop", e => {
+        row.style.outline = "";
+        if (!e.dataTransfer.types.includes(dragType)) return;
+        e.preventDefault(); e.stopPropagation();
+        const [hash, doc, index] = JSON.parse(e.dataTransfer.getData(dragType));
+        if (hash !== sessionHash || doc !== activeDocId || index === l.index) return;
+        const from = currentDoc().layerIndexes.indexOf(index);
+        if (from < 0) return;
+        moveSelected(from < z - 1 ? "up" : "down", l.index, index)
+          .catch(err => setSendStatus("调整图层顺序失败：" + err.message));
+      });
+      row.setAttribute("role", "listitem");
+      row.tabIndex = 0;
+
+      const controls = document.createElement("div");
+      controls.className = "layer-controls";
+      for (const action of ["visible", "locked"]) {
+        const btn = document.createElement("button");
+        const on = action === "visible" ? l.visible : l.locked;
+        btn.className = `layer-toggle${action === "visible" && !on ? " is-off" : ""}${action === "locked" && on ? " is-locked" : ""}`;
+        btn.dataset.action = action;
+        btn.title = action === "visible" ? (on ? "隐藏图层" : "显示图层") : (on ? "解锁图层" : "锁定图层");
+        btn.setAttribute("aria-label", `${btn.title}：${l.name}`);
+        btn.innerHTML = action === "visible"
+          ? (on ? '<svg viewBox="0 0 20 20"><path d="M2 10s3-5 8-5 8 5 8 5-3 5-8 5-8-5-8-5Z"/><circle cx="10" cy="10" r="2.5"/></svg>'
+               : '<svg viewBox="0 0 20 20"><path d="M3 3l14 14M8 5.3A8 8 0 0 1 10 5c5 0 8 5 8 5a13 13 0 0 1-2.5 2.9M5.5 7.2A13 13 0 0 0 2 10s3 5 8 5a8 8 0 0 0 3-.5"/></svg>')
+          : (on ? '<svg viewBox="0 0 20 20"><rect x="4" y="9" width="12" height="8" rx="1"/><path d="M7 9V6a3 3 0 0 1 6 0v3"/></svg>'
+               : '<svg viewBox="0 0 20 20"><rect x="4" y="9" width="12" height="8" rx="1"/><path d="M7 9V6a3 3 0 0 1 5.5-1.7"/></svg>');
+        controls.appendChild(btn);
+      }
+
+      const thumb = document.createElement("div");
+      thumb.className = "layer-thumb";
+      if (l.src) { const img = document.createElement("img"); img.src = l.src; img.alt = ""; img.draggable = false; thumb.appendChild(img); }
+
+      const copy = document.createElement("div");
+      copy.className = "layer-copy";
+      const name = document.createElement("div");
+      name.className = "layer-name";
+      name.textContent = l.name;
+      thumb.draggable = name.draggable = total > 1;
+      thumb.title = total > 1 ? "拖动缩略图调整图层顺序" : l.name;
+      name.title = l.name + " · 双击重命名" + (total > 1 ? " · 拖动排序" : "");
+      const type = document.createElement("div");
+      const parts = [`#${z}`, l.format === "svg" ? (l.draft ? "SVG*" : "SVG") : "PNG", l.width && l.height ? `${l.width}×${l.height}` : "位图"];
+      if (total > 1 && z === total) parts.push("顶层");
+      else if (total > 1 && z === 1) parts.push("底层");
+      if (l.locked) parts.push("已锁定");
+      if (!l.visible) parts.push("已隐藏");
+      type.className = "layer-type";
+      type.textContent = parts.join(" · ");
+      const op = document.createElement("div");
+      op.className = "layer-opacity";
+      const slider = document.createElement("input");
+      slider.type = "range"; slider.min = "0"; slider.max = "100"; slider.value = String(Math.round(l.opacity * 100));
+      slider.setAttribute("aria-label", `${l.name} 透明度`);
+      const label = document.createElement("span");
+      label.textContent = `${Math.round(l.opacity * 100)}%`;
+      op.append(slider, label);
+      // 变换 / 混合 / 影调用短标签单独一行，避免把图层信息行挤到省略号。
+      const fx = [];
+      if(l.effects?.original) fx.push("智能对象");
+      if(l.effects?.mask) fx.push(l.effects.mask.enabled?(l.effects.mask.below?"跨层蒙版":"蒙版"):"蒙版停用");
+      if(l.effects?.adjustments?.length) fx.push("调整层 ×"+l.effects.adjustments.length);
+      if (Math.round(Number(l.rotation) || 0)) fx.push(`${Math.round(l.rotation)}°`);
+      if ((Number(l.scaleX) || 1) !== 1 || (Number(l.scaleY) || 1) !== 1) fx.push(`${round2(l.scaleX)}×${round2(l.scaleY)}`);
+      if (l.blend && l.blend !== "normal") fx.push(l.blend);
+      if (l.adjustments) fx.push(...adjustmentLabels(l.adjustments).slice(0, 4));
+      copy.append(name, type);
+      if (fx.length) {
+        const fxRow = document.createElement("div");
+        fxRow.className = "layer-fx";
+        for (const label of fx) {
+          const chip = document.createElement("span");
+          chip.className = "fx-chip";
+          chip.textContent = label;
+          fxRow.appendChild(chip);
+        }
+        copy.appendChild(fxRow);
+      }
+      const report = document.createElement("div");
+      report.className = "layer-report";
+      const offset = l.offsetX || l.offsetY;
+      const status = document.createElement("span");
+      report.append(status);
+      status.textContent = !l.visible ? "" : !layerShown(l) ? "单层预览中暂隐" :
+        l.opacity === 0 ? "不透明度为 0" : l.report || "";
+      if (offset) {
+        const reset = document.createElement("button");
+        reset.dataset.action = "reset-position";
+        reset.textContent = "位置归零";
+        reset.disabled = !!l.locked;
+        report.append(" 偏移 " + (l.offsetX || 0) + ", " + (l.offsetY || 0),reset);
+      }
+      copy.append(report);
+      copy.append(op);
+
+      row.append(controls, thumb, copy);
+      const dot = document.createElement("span"); dot.className = "layer-dot"; dot.hidden = l.index !== selectedIndex; row.appendChild(dot);
+      const items=l.effects?.adjustments||[];
+      for(let i=items.length-1;i>=0;i--)list.appendChild(adjustmentRow(l,items[i],i));
+      list.appendChild(row);
+    });
+  }
+
+  function adjustmentRow(l,a,i){
+    const row=document.createElement("div");
+    row.className="adj-row"+(maskTarget?.id===a.id?" active":"");
+    const button=(label,title,fn)=>{
+      const b=document.createElement("button");
+      b.textContent=label;b.title=title;b.setAttribute("aria-label",title);
+      b.onclick=()=>studioRun(()=>studioStart(async()=>{selectLayer(l.index);await fn();}));
+      row.append(b);return b;
+    };
+    button(a.enabled?"●":"○",a.enabled?"停用调整层":"启用调整层",async()=>{
+      const r=await callTool("layer_effects",{index:l.index,id:a.id,action:"toggleAdjustment"});
+      applyState(r.structuredContent);
+    });
+    const left=button("","画笔编辑调整 "+(i+1)+" 的蒙版",()=>{
+      if(!a.enabled||l.locked||!layerShown(l))throw Error("请先启用调整层并解锁、显示原图层");
+      setTool("brush",a.mask?.invert?"reveal":"hide",a.id);row.classList.add("active");
+    });
+    const thumb=makeCanvas(72,52),ctx=thumb.getContext("2d");
+    ctx.fillStyle="white";ctx.fillRect(0,0,72,52);
+    if(a.mask){
+      ctx.globalCompositeOperation=a.mask.invert?"destination-out":"destination-in";
+      ctx.drawImage(maskStencil(a.mask,l,thumb),0,0);
+      if(!a.mask.enabled)thumb.style.opacity=".4";
+    }
+    left.append(thumb);
+    const right=button("调整 "+(i+1)+"  ·  参数","编辑调整层参数",()=>showEffects("adjust",a.id));
+    const desc=document.createElement("small");
+    desc.textContent=Object.entries(a.values).filter(([key])=>["brightness","contrast","saturation"].includes(key)).map(([k,v])=>ADJ_LABELS[k]+Math.round(v*100)).join(" · ")||"调整参数";
+    right.append(desc);
+    return row;
+  }
+
+  function renderSessions() {
+    const sel = $("session-select");
+    const sessions = state?.sessions || [];
+    sel.replaceChildren();
+    if (!sessions.length) {
+      const opt = document.createElement("option");
+      opt.textContent = state?.sessionHash ? `${state.sessionHash.slice(0, 10)}…` : "无会话";
+      sel.appendChild(opt);
+      return;
+    }
+    for (const s of sessions) {
+      const opt = document.createElement("option");
+      opt.value = s.hash;
+      opt.textContent = `${s.hash.slice(0, 8)}… · ${s.imageCount} 图${s.current ? " (当前)" : ""}`;
+      opt.selected = s.hash === state?.sessionHash;
+      sel.appendChild(opt);
+    }
+  }
+
+  // ================= 落笔：画笔 / 图形 / 填充 / 渐变 =================
+  // 设计：编辑在本地 canvas 上完成，落笔后把整层 PNG 写回服务端（write_layer_pixels）。
+  // 这样服务端看到的永远是真实像素，合成参考图 / 导出 / Agent 取图都不需要第二套算法。
+  // 图层内的布尔运算用 canvas 的 globalCompositeOperation 表达，对形状与既有像素一视同仁。
+  const PAINT_TOOLS = ["brush", "shape", "fill", "gradient"];
+  const PAINT_LABELS = { brush: "画笔", shape: "图形", fill: "填充", gradient: "渐变", text: "文字" };
+  // 文字和四种落笔工具共用同一套「本地 canvas → 整层 PNG 写回」的会话，所以一起算编辑工具。
+  const EDIT_TOOLS = [...PAINT_TOOLS, "text"];
+  const BOOL_LABELS = { union: "合并", subtract: "减去", intersect: "交叉", xor: "异或" };
+  const BOOL_GCO = {
+    union: "source-over", subtract: "destination-out",
+    intersect: "destination-in", xor: "xor", atop: "source-atop",
+  };
+
+  const paint = {
+    fg: "#111111",
+    bg: "#FFFFFF",
+    shadowColor: "#00000099",
+    brush: { size: 14, hardness: 100, alpha: 100 },
+    shape: { kind: "rect", fill: true, stroke: true, width: 4 },
+    fill: { tol: 24, contiguous: true },
+    gradient: { kind: "linear", toAlpha: false, atop: false },
+    // 文字默认样式：新文字框复制这一份，面板改动同时写回这里（下一段文字继承同样的样子）
+    text: {
+      text: "", fontId: "sans", size: 64, weight: 400, italic: false, underline: false, strike: false,
+      align: "left", letter: 0, lineHeight: 1.35, strokeWidth: 0, opacity: 100, rotate: 0,
+      shadow: { on: false, blur: 10, dx: 0, dy: 6 },
+    },
+    boolOp: "union",
+    session: null,
+    colorTarget: "fg",
+  };
+
+  function normalizeHex(input) {
+    const m = /^#?([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.exec(String(input || "").trim());
+    if (!m) return null;
+    let h = m[1];
+    if (h.length === 3) h = h.split("").map((c) => c + c).join("");
+    return `#${h.slice(0, 6).toUpperCase()}`;
+  }
+
+  /** 阴影色支持 8 位带 alpha（#RRGGBBAA），其余颜色仍收敛到 6 位。 */
+  function normalizeHexA(input) {
+    const m = /^#?([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.exec(String(input || "").trim());
+    if (!m) return null;
+    let h = m[1];
+    if (h.length === 3) h = h.split("").map((c) => c + c).join("");
+    return `#${h.toUpperCase()}`;
+  }
+
+  function hexToRgba(hex, alpha = 1) {
+    const h = normalizeHex(hex) || "#000000";
+    const r = parseInt(h.slice(1, 3), 16), g = parseInt(h.slice(3, 5), 16), b = parseInt(h.slice(5, 7), 16);
+    return `rgba(${r},${g},${b},${alpha})`;
+  }
+
+  function hexToRgbTuple(hex) {
+    const h = normalizeHex(hex) || "#000000";
+    return [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16), 255];
+  }
+
+  function renderSwatches() {
+    const fg = $("fg-color"), bg = $("bg-color");
+    if (fg) fg.style.background = paint.fg;
+    if (bg) bg.style.background = paint.bg;
+    const tf = $("tb-fg"), tb = $("tb-bg"), ts = $("tb-shadow");
+    if (tf) tf.style.background = paint.fg;
+    if (tb) tb.style.background = paint.bg;
+    if (ts) ts.style.background = paint.shadowColor;
+  }
+
+  function setColor(target, hex) {
+    const norm = target === "shadow" ? normalizeHexA(hex) : normalizeHex(hex);
+    if (!norm) return;
+    if (target === "shadow") paint.shadowColor = norm;
+    else if (target === "fg" || target === "bg") paint[target] = norm;
+    else return;
+    // 文字颜色/描边色/阴影色都直接取前景、背景与阴影色，改完立刻重画当前文字框
+    if (tool === "text") drawTextPreview();
+    renderSwatches();
+    $("cp-native").value = norm.slice(0, 7);
+    $("cp-hex").value = norm.slice(1);
+  }
+
+  // ---- 落笔会话 ----
+  // ================= 矢量图层（SVG 模式） =================
+  // 新建图层默认是 SVG：图形以「元素」形式存在内存里（未保存时只在标签页的 * 上体现），
+  // 保存时序列化成 .svg 文件；显示与预览都在本地 canvas 上按模型重画，
+  // 所以「边画边看」和「存成文件后」是同一份几何，不存在两套渲染算法打架。
+  const vecModels = new Map();   // index -> { w, h, elements: [] }
+  const round1 = (v) => Math.round((Number(v) || 0) * 100) / 100;
+
+  function escapeXmlText(text) {
+    return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  function unescapeXmlText(text) {
+    return String(text).replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&amp;/g, "&");
+  }
+
+  /** 解析 .svg：尺寸取 width/height，图形模型取 <desc id="mskit-vector"> 里的 JSON。 */
+  function parseVectorModel(svg, fw, fh) {
+    const model = { w: Math.max(1, Math.round(fw || 512)), h: Math.max(1, Math.round(fh || 512)), elements: [] };
+    if (!svg) return model;
+    const head = /<svg[^>]*>/i.exec(svg);
+    if (head) {
+      const w = /\bwidth\s*=\s*"([\d.]+)"/i.exec(head[0]);
+      const h = /\bheight\s*=\s*"([\d.]+)"/i.exec(head[0]);
+      if (w) model.w = Math.max(1, Math.round(Number(w[1])));
+      if (h) model.h = Math.max(1, Math.round(Number(h[1])));
+    }
+    const desc = /<desc[^>]*id="mskit-vector"[^>]*>([\s\S]*?)<\/desc>/i.exec(svg);
+    if (desc) {
+      try {
+        const json = JSON.parse(unescapeXmlText(desc[1]));
+        if (Array.isArray(json?.elements)) {
+          // id 是 Agent 与箭头工具共用的元素标识；缺 id 的老数据按顺序补 e0/e1…
+          model.elements = json.elements.map((el, i) => ({ ...el, id: el.id || `e${i}`, tx: Number(el.tx) || 0, ty: Number(el.ty) || 0 }));
+        }
+        if (Number(json?.w) > 0) model.w = Math.round(Number(json.w));
+        if (Number(json?.h) > 0) model.h = Math.round(Number(json.h));
+      } catch { /* 只认画面、不认模型：当空层处理，别把整层弄丢 */ }
+    }
+    return model;
+  }
+
+  function vecModelFor(layer) {
+    if (!layer) return { w: 512, h: 512, elements: [] };
+    let m = vecModels.get(layer.index);
+    if (!m) { m = parseVectorModel(layer.svg, layer.width, layer.height); vecModels.set(layer.index, m); }
+    return m;
+  }
+
+  function nextVecId(model) {
+    const used = new Set((model?.elements || []).map((e) => e.id));
+    let i = 0;
+    while (used.has(`e${i}`)) i++;
+    return `e${i}`;
+  }
+
+  /** 往模型里塞一个元素：统一补 id 与位移，保证「界面画的」和「Agent 改的」是同一套标识。 */
+  function pushVectorElement(model, el) {
+    el.id = el.id || nextVecId(model);
+    if (el.tx === undefined) el.tx = 0;
+    if (el.ty === undefined) el.ty = 0;
+    model.elements.push(el);
+    return el;
+  }
+
+  function drawVectorElement(ctx, el) {
+    if (!el || !el.t) return;
+    const dx = Number(el.tx) || 0, dy = Number(el.ty) || 0;
+    const shifted = !!(dx || dy);
+    if (shifted) { ctx.save(); ctx.translate(dx, dy); }
+    if (el.t === "text") {
+      paintTextBlock(ctx, { x: el.x, y: el.y, props: el.props || {} });
+      if (shifted) ctx.restore();
+      return;
+    }
+    ctx.save();
+    ctx.globalAlpha = Number.isFinite(el.alpha) ? Math.max(0, Math.min(1, el.alpha)) : 1;
+    ctx.globalCompositeOperation = "source-over";
+    if (el.t === "path") {
+      const pts = el.pts || [];
+      ctx.strokeStyle = el.stroke || "#000000";
+      ctx.fillStyle = el.stroke || "#000000";
+      ctx.lineWidth = Math.max(0.5, Number(el.width) || 2);
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      if (pts.length <= 1) {
+        if (pts.length === 1) { ctx.beginPath(); ctx.arc(pts[0][0], pts[0][1], ctx.lineWidth / 2, 0, Math.PI * 2); ctx.fill(); }
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(pts[0][0], pts[0][1]);
+        for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+        ctx.stroke();
+      }
+    } else if (el.t === "rect" || el.t === "ellipse") {
+      ctx.beginPath();
+      if (el.t === "rect") ctx.rect(el.x, el.y, Math.max(0.5, el.w), Math.max(0.5, el.h));
+      else ctx.ellipse(el.cx, el.cy, Math.max(0.5, el.rx), Math.max(0.5, el.ry), 0, 0, Math.PI * 2);
+      if (el.fill) { ctx.fillStyle = el.fill; ctx.fill(); }
+      if (el.stroke && Number(el.sw) > 0) { ctx.lineWidth = Number(el.sw); ctx.strokeStyle = el.stroke; ctx.stroke(); }
+    } else if (el.t === "line") {
+      ctx.strokeStyle = el.stroke || "#000000";
+      ctx.lineWidth = Math.max(0.5, Number(el.sw) || 2);
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(el.x1, el.y1);
+      ctx.lineTo(el.x2, el.y2);
+      ctx.stroke();
+    } else if (el.t === "gradient") {
+      let grad;
+      if (el.kind === "radial") grad = ctx.createRadialGradient(el.x1, el.y1, 0, el.x1, el.y1, Math.max(1, el.r || 1));
+      else grad = ctx.createLinearGradient(el.x1, el.y1, el.x2, el.y2);
+      grad.addColorStop(0, el.from);
+      grad.addColorStop(1, el.to);
+      ctx.fillStyle = grad;
+      ctx.fillRect(el.x, el.y, el.w, el.h);
+    }
+    ctx.restore();
+    if (shifted) ctx.restore();
+  }
+
+  function drawVectorModel(ctx, model) {
+    for (const el of model?.elements || []) drawVectorElement(ctx, el);
+  }
+
+  /** 单个元素 → SVG 标记；位移用外层 <g transform="translate">，任何类型都不用重排版。 */
+  function elementToSvg(el) {
+    const inner = elementInnerSvg(el);
+    if (!inner) return "";
+    const dx = round1(el.tx || 0), dy = round1(el.ty || 0);
+    return dx || dy ? `<g transform="translate(${dx} ${dy})">${inner}</g>` : inner;
+  }
+
+  function elementInnerSvg(el) {
+    const op = Number.isFinite(el.alpha) && el.alpha < 1 ? ` opacity="${round1(el.alpha)}"` : "";
+    if (el.t === "path") {
+      const pts = el.pts || [];
+      if (!pts.length) return "";
+      const d = pts.map((p, i) => `${i ? "L" : "M"}${round1(p[0])} ${round1(p[1])}`).join(" ");
+      return `<path d="${d}" fill="none" stroke="${el.stroke}" stroke-width="${round1(el.width)}" stroke-linecap="round" stroke-linejoin="round"${op}/>`;
+    }
+    if (el.t === "rect") {
+      return `<rect x="${round1(el.x)}" y="${round1(el.y)}" width="${round1(el.w)}" height="${round1(el.h)}"`
+        + ` fill="${el.fill || "none"}"${el.stroke ? ` stroke="${el.stroke}" stroke-width="${round1(el.sw)}"` : ""}${op}/>`;
+    }
+    if (el.t === "ellipse") {
+      return `<ellipse cx="${round1(el.cx)}" cy="${round1(el.cy)}" rx="${round1(el.rx)}" ry="${round1(el.ry)}"`
+        + ` fill="${el.fill || "none"}"${el.stroke ? ` stroke="${el.stroke}" stroke-width="${round1(el.sw)}"` : ""}${op}/>`;
+    }
+    if (el.t === "line") {
+      return `<line x1="${round1(el.x1)}" y1="${round1(el.y1)}" x2="${round1(el.x2)}" y2="${round1(el.y2)}"`
+        + ` stroke="${el.stroke}" stroke-width="${round1(el.sw)}" stroke-linecap="round"${op}/>`;
+    }
+    if (el.t === "gradient") {
+      const id = `grad-${Math.abs(Math.round((el.x1 + el.y1 + el.x2 + el.y2 + (el.r || 0)) * 1000))}`;
+      const stops = `<stop offset="0" stop-color="${el.from}"/><stop offset="1" stop-color="${el.to}"/>`;
+      const paint = el.kind === "radial"
+        ? `<radialGradient id="${id}" gradientUnits="userSpaceOnUse" cx="${round1(el.x1)}" cy="${round1(el.y1)}" r="${round1(el.r || 1)}">${stops}</radialGradient>`
+        : `<linearGradient id="${id}" gradientUnits="userSpaceOnUse" x1="${round1(el.x1)}" y1="${round1(el.y1)}" x2="${round1(el.x2)}" y2="${round1(el.y2)}">${stops}</linearGradient>`;
+      return `<defs>${paint}</defs><rect x="${round1(el.x)}" y="${round1(el.y)}" width="${round1(el.w)}" height="${round1(el.h)}" fill="url(#${id})"${op}/>`;
+    }
+    if (el.t === "text") {
+      // 文字保留首次排版时的原样快照：服务端没有字体度量，靠它才能在不丢字的前提下做元素级编辑
+      if (el.svg) {
+        if (!el.bbox) {
+          try {
+            const mm = textMetrics(measureCtx, { x: el.x, y: el.y, props: el.props || {} });
+            el.bbox = { x: el.x, y: el.y, width: mm.w, height: mm.h };
+          } catch { /* 字体还没加载就先不给 bbox */ }
+        }
+        return el.svg;
+      }
+      const p = el.props || {};
+      const m = textMetrics(measureCtx, { x: el.x, y: el.y, props: p });
+      el.bbox = { x: el.x, y: el.y, width: m.w, height: m.h };
+      const cx = el.x + m.w / 2, cy = el.y + m.h / 2;
+      const strokeW = Math.max(0, Number(p.strokeWidth) || 0);
+      const letter = Number(p.letter) || 0;
+      const rot = Number(p.rotate) || 0;
+      const alpha = Math.max(0.02, Math.min(1, Number(p.opacity ?? 100) / 100));
+      const sh = p.shadow || {};
+      const filter = sh.on
+        ? `<defs><filter id="txt-shadow" x="-50%" y="-50%" width="200%" height="200%">`
+          + `<feDropShadow dx="${round1(sh.dx)}" dy="${round1(sh.dy)}" stdDeviation="${round1((Number(sh.blur) || 0) / 2)}" flood-color="${p.shadowColor || "#000000"}"/></filter></defs>`
+        : "";
+      const body = m.lines.map((line, i) => {
+        if (!line.length) return "";
+        const lw = m.widths[i];
+        const x0 = el.x + (p.align === "center" ? (m.w - lw) / 2 : p.align === "right" ? m.w - lw : 0);
+        const yb = el.y + (i + 0.5) * m.lineH + m.size * 0.32;
+        const deco = [p.underline ? "underline" : "", p.strike ? "line-through" : ""].filter(Boolean).join(" ");
+        const attrs = [
+          `x="${round1(x0)}"`, `y="${round1(yb)}"`,
+          `font-family="${escapeXmlText(fontEntry(p.fontId).family)}"`,
+          `font-size="${round1(m.size)}"`,
+          `font-weight="${Number(p.weight) || 400}"`,
+          p.italic ? 'font-style="italic"' : "",
+          `fill="${p.color || "#111111"}"`,
+          letter ? `letter-spacing="${round1(letter)}"` : "",
+          strokeW > 0 ? `stroke="${p.strokeColor || "#FFFFFF"}" stroke-width="${round1(strokeW)}" stroke-linejoin="round" paint-order="stroke"` : "",
+          deco ? `text-decoration="${deco}"` : "",
+        ].filter(Boolean).join(" ");
+        return `<text ${attrs}>${escapeXmlText(line)}</text>`;
+      }).join("");
+      const transform = rot ? ` transform="rotate(${round1(rot)} ${round1(cx)} ${round1(cy)})"` : "";
+      const markup = `<g${transform}${alpha < 1 ? ` opacity="${round1(alpha)}"` : ""}${sh.on ? ' filter="url(#txt-shadow)"' : ""}>${filter}${body}</g>`;
+      el.svg = markup;
+      return markup;
+    }
+    return "";
+  }
+
+  function vectorSvgText(model) {
+    const w = Math.max(1, Math.round(model.w || 1));
+    const h = Math.max(1, Math.round(model.h || 1));
+    const body = (model.elements || []).map(elementToSvg).filter(Boolean).join("");
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">`
+      + `<desc id="mskit-vector">${escapeXmlText(JSON.stringify({ v: 1, w, h, elements: model.elements || [] }))}</desc>`
+      + body
+      + `</svg>`;
+  }
+
+  /** 矢量层 → 一张 canvas（给 Konva.Image 直接当图像用，落笔会话也挂在同一张上面）。 */
+  function vectorCanvasFor(layer) {
+    const m = vecModelFor(layer);
+    const c = makeCanvas(layer.width || m.w, layer.height || m.h);
+    const ctx = c.getContext("2d");
+    ctx.globalCompositeOperation = "source-over";
+    drawVectorModel(ctx, m);
+    return c;
+  }
+
+  /** 矢量层：按模型重画底图（不经过 stroke 层，落笔预览仍然走 renderPaintView）。 */
+  function rerenderVectorSession() {
+    const s = paint.session;
+    if (!s) return;
+    const layer = findLayer(s.index);
+    if (!layer) return;
+    const ctx = s.base.getContext("2d");
+    ctx.save();
+    ctx.globalCompositeOperation = "source-over";
+    ctx.globalAlpha = 1;
+    ctx.clearRect(0, 0, s.w, s.h);
+    drawVectorModel(ctx, vecModelFor(layer));
+    ctx.restore();
+    renderPaintView();
+  }
+
+  function markUnsaved(index) {
+    const doc = (state?.documents || []).find((d) => (d.layerIndexes || []).includes(index));
+    if (doc) doc.unsaved = true;
+    renderTabs();
+  }
+
+  // ================= 对象选择箭头（A）：直接点选矢量图层里的一个图形 =================
+  // 选中的元素会带着 elementId 一起进提示词，Agent 就能用 update_vector_element 之类
+  // 的工具只改这一个图形，不用整层重写；拖动 / 方向键 / Delete 也能直接改。
+  let vecSel = null;        // { layerIndex, elementId }
+  let vecDrag = null;       // { layerIndex, elementId, startLocal, dx, dy, node }
+  let vecSelNode = null;
+
+  function vecFindEl(layerIndex, elementId) {
+    const layer = findLayer(layerIndex);
+    if (!layer || layer.format !== "svg") return null;
+    return (vecModelFor(layer).elements || []).find((e) => e.id === elementId) || null;
+  }
+
+  function vecElBBox(el) {
+    if (!el) return null;
+    const dx = Number(el.tx) || 0, dy = Number(el.ty) || 0;
+    let box = null;
+    if (el.t === "rect" || el.t === "gradient") box = { x: el.x, y: el.y, width: Math.max(0.5, el.w), height: Math.max(0.5, el.h) };
+    else if (el.t === "ellipse") box = { x: el.cx - el.rx, y: el.cy - el.ry, width: Math.max(0.5, el.rx * 2), height: Math.max(0.5, el.ry * 2) };
+    else if (el.t === "line") box = { x: Math.min(el.x1, el.x2), y: Math.min(el.y1, el.y2), width: Math.abs(el.x2 - el.x1), height: Math.abs(el.y2 - el.y1) };
+    else if (el.t === "path") {
+      const pts = el.pts || [];
+      if (!pts.length) return null;
+      const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
+      box = { x: Math.min(...xs), y: Math.min(...ys), width: Math.max(...xs) - Math.min(...xs), height: Math.max(...ys) - Math.min(...ys) };
+    } else if (el.t === "text") {
+      if (el.bbox) box = { ...el.bbox };
+      else {
+        try { const m = textMetrics(measureCtx, { x: el.x, y: el.y, props: el.props || {} }); box = { x: el.x, y: el.y, width: m.w, height: m.h }; } catch { return null; }
+      }
+    }
+    if (!box) return null;
+    // 细线也要能点到：给最小 2px 的边框
+    return { x: box.x + dx, y: box.y + dy, width: Math.max(2, box.width), height: Math.max(2, box.height) };
+  }
+
+  function distToSeg(px, py, x1, y1, x2, y2) {
+    const vx = x2 - x1, vy = y2 - y1;
+    const len2 = vx * vx + vy * vy;
+    const t = len2 ? Math.max(0, Math.min(1, ((px - x1) * vx + (py - y1) * vy) / len2)) : 0;
+    return Math.hypot(px - (x1 + t * vx), py - (y1 + t * vy));
+  }
+
+  /** 点到某个元素上了吗：填充按内部判定，只有描边的按边线判定，容差随缩放走。 */
+  function vecHitElement(el, px, py) {
+    const tol = Math.max(3, 6 / (stage?.scaleX() || 1));
+    const x = px - (Number(el.tx) || 0), y = py - (Number(el.ty) || 0);
+    const filled = el.t === "gradient" || (el.fill && el.fill !== "none" && el.fill !== "transparent");
+    if (el.t === "rect" || el.t === "gradient") {
+      const l = el.x, t = el.y, r = el.x + el.w, b = el.y + el.h;
+      if (filled) return x >= l - tol && x <= r + tol && y >= t - tol && y <= b + tol;
+      const nearV = Math.min(Math.abs(x - l), Math.abs(x - r)) <= tol && y >= t - tol && y <= b + tol;
+      const nearH = Math.min(Math.abs(y - t), Math.abs(y - b)) <= tol && x >= l - tol && x <= r + tol;
+      return nearV || nearH;
+    }
+    if (el.t === "ellipse") {
+      const rx = Math.max(1, el.rx), ry = Math.max(1, el.ry);
+      const d = ((x - el.cx) ** 2) / (rx * rx) + ((y - el.cy) ** 2) / (ry * ry);
+      const band = tol / Math.min(rx, ry);
+      if (filled) return d <= 1 + band;
+      return Math.abs(Math.sqrt(d) - 1) <= band;
+    }
+    if (el.t === "line") return distToSeg(x, y, el.x1, el.y1, el.x2, el.y2) <= Math.max(tol, (Number(el.sw) || 2) / 2 + tol);
+    if (el.t === "path") {
+      const pts = el.pts || [], reach = Math.max(tol, (Number(el.width) || 2) / 2 + tol);
+      if (pts.length === 1) return Math.hypot(x - pts[0][0], y - pts[0][1]) <= reach;
+      for (let i = 1; i < pts.length; i++) if (distToSeg(x, y, pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1]) <= reach) return true;
+      return false;
+    }
+    if (el.t === "text") {
+      const b = vecElBBox(el);
+      return !!b && x >= b.x - tol && x <= b.x + b.width + tol && y >= b.y - tol && y <= b.y + b.height + tol;
+    }
+    return false;
+  }
+
+  function vecLocalOf(node, abs) {
+    if (!node || !abs) return null;
+    const p = node.getAbsoluteTransform().copy().invert().point(abs);
+    return [p.x, p.y];
+  }
+
+  /** 从上往下找第一个被点中的图形；只找可见的矢量层。 */
+  function vecPickAt(abs) {
+    const lyrs = docLayers().filter((l) => l.format === "svg" && l.visible && !l.locked);
+    for (let i = lyrs.length - 1; i >= 0; i--) {
+      const layer = lyrs[i];
+      const node = layerNodes.get(layer.index);
+      const local = vecLocalOf(node, abs);
+      if (!local) continue;
+      const els = vecModelFor(layer).elements || [];
+      for (let k = els.length - 1; k >= 0; k--) {
+        if (vecHitElement(els[k], local[0], local[1])) return { layer, el: els[k], local };
+      }
+    }
+    return null;
+  }
+
+  function vecSelectedTarget() {
+    if (!vecSel) return null;
+    const layer = findLayer(vecSel.layerIndex);
+    const el = vecFindEl(vecSel.layerIndex, vecSel.elementId);
+    if (!layer || !el) return null;
+    return { layer, el, bbox: vecElBBox(el) };
+  }
+
+  function stageRectOfBBox(layer, bbox, offset) {
+    const node = layerNodes.get(layer.index);
+    if (!node || !bbox) return null;
+    // 用「节点 → 画布」的变换（getTransform）：选中框和图形活在同一个坐标空间里，
+    // 画布平移缩放由 Konva 自己处理，不会因为 stage 变换算错位置。
+    const m = node.getTransform();
+    const ox = offset?.dx || 0, oy = offset?.dy || 0;
+    const corners = [[bbox.x, bbox.y], [bbox.x + bbox.width, bbox.y], [bbox.x + bbox.width, bbox.y + bbox.height], [bbox.x, bbox.y + bbox.height]]
+      .map(([x, y]) => m.point({ x: x + ox, y: y + oy }));
+    const xs = corners.map((p) => p.x), ys = corners.map((p) => p.y);
+    return { x: Math.min(...xs), y: Math.min(...ys), width: Math.max(...xs) - Math.min(...xs), height: Math.max(...ys) - Math.min(...ys) };
+  }
+
+  function drawVecSelection(offset) {
+    if (!uiLayer) return;
+    if (vecSelNode) { vecSelNode.destroy(); vecSelNode = null; }
+    const hit = vecSelectedTarget();
+    if (!hit) { uiLayer.batchDraw(); return; }
+    const r = stageRectOfBBox(hit.layer, hit.bbox, offset);
+    if (!r) return;
+    const host = canvasGroup || uiLayer;
+    vecSelNode = new Konva.Rect({
+      x: r.x - 2, y: r.y - 2, width: Math.max(4, r.width + 4), height: Math.max(4, r.height + 4),
+      stroke: "#f0b429", strokeWidth: 1.5 / (stage.scaleX() || 1), dash: [5, 3], listening: false, name: "vec-selection",
+    });
+    host.add(vecSelNode);
+    vecSelNode.moveToTop();
+    uiLayer.batchDraw();
+  }
+
+  function selectVectorElement(layerIndex, elementId) {
+    vecSel = { layerIndex, elementId };
+    drawVecSelection();
+    updateVecInfo();
+  }
+
+  function clearVectorSelection(silent) {
+    vecSel = null;
+    vecDrag = null;
+    if (vecSelNode) { vecSelNode.destroy(); vecSelNode = null; }
+    if (uiLayer) uiLayer.batchDraw();
+    if (!silent) updateVecInfo();
+  }
+
+  function updateVecInfo() {
+    const el = $("sel-info");
+    if (!el) return;
+    const hit = vecSelectedTarget();
+    if (!hit) {
+      if (tool === "pick") el.textContent = "对象选择：点画布里的图形选中它（只对矢量层生效）";
+      else if (!selection) el.textContent = "未选择区域";
+      return;
+    }
+    const el2 = hit.el;
+    const b = hit.bbox;
+    const label = el2.t === "text" ? `文字「${String(el2.props?.text || "").slice(0, 12)}」` : el2.t;
+    el.textContent = `已选中 ${el2.id} · ${label} · ${Math.round(b?.width || 0)}×${Math.round(b?.height || 0)}`
+      + `　←→↑↓ 微移 · Shift 加速 · Del 删除`;
+  }
+
+  /** 只重画某一层（矢量层按模型重拼 canvas；位图或找不到节点时整页重画兜底）。 */
+  function rerenderLayerNode(index) {
+    const layer = findLayer(index);
+    const node = layerNodes.get(index);
+    if (!layer || !node || layer.format !== "svg") { renderLayers().catch(() => {}); return; }
+    try {
+      node.image(maskImage(layer,vectorCanvasFor(layer)));
+      node.getLayer()?.batchDraw();
+    } catch { renderLayers().catch(() => {}); }
+  }
+
+  async function moveSelectedElement(dx, dy) {
+    const hit = vecSelectedTarget();
+    if (!hit) { setSendStatus("先用箭头（A）点选一个图形"); return; }
+    if (standalone) {
+      const before = vecElBBox(hit.el);
+      hit.el.tx = round1((Number(hit.el.tx) || 0) + dx);
+      hit.el.ty = round1((Number(hit.el.ty) || 0) + dy);
+      rerenderLayerNode(hit.layer.index);
+      drawVecSelection();
+      updateVecInfo();
+      setSendStatus(`已移动 ${hit.el.id} 到 (${Math.round(before.x + dx)}, ${Math.round(before.y + dy)})（独立预览不写盘）`);
+      return;
+    }
+    try {
+      const r = await callTool("move_vector_element", { index: hit.layer.index, elementId: hit.el.id, dx, dy });
+      if (r?.structuredContent?.vectorEdit) {
+        // 服务端已经重排了 SVG：按新内容重画这一层，保持箭头仍选在同一个元素上
+        const edit = r.structuredContent.vectorEdit;
+        vecModels.delete(edit.index);
+        await refresh();
+        selectVectorElement(edit.index, hit.el.id);
+        setSendStatus(`已移动 ${hit.el.id}（草稿 · Ctrl+S 落盘）`);
+      }
+    } catch (e) { setSendStatus(`移动元素失败：${e.message}`); }
+  }
+
+  async function deleteSelectedElement() {
+    const hit = vecSelectedTarget();
+    if (!hit) { setSendStatus("先用箭头（A）点选一个图形"); return; }
+    if (standalone) {
+      const model = vecModelFor(hit.layer);
+      model.elements = model.elements.filter((e) => e.id !== hit.el.id);
+      clearVectorSelection(true);
+      rerenderLayerNode(hit.layer.index);
+      setSendStatus(`已删除 ${hit.el.id}（独立预览不写盘）`);
+      return;
+    }
+    try {
+      const r = await callTool("delete_vector_element", { index: hit.layer.index, elementId: hit.el.id });
+      clearVectorSelection(true);
+      await refresh();
+      setSendStatus(r?.structuredContent?.vectorEdit ? `已删除 ${hit.el.id}（草稿 · Ctrl+S 落盘）` : "已删除该元素");
+    } catch (e) { setSendStatus(`删除元素失败：${e.message}`); }
+  }
+
+  function paintTargetLayer() {
+    const layers = docLayers();
+    if (!layers.length) return null;
+    if (selectedIndex != null) {
+      const picked = findLayer(selectedIndex);
+      if (picked && picked.visible && !picked.locked) return picked;
+    }
+    const usable = layers.filter((l) => l.visible && !l.locked);
+    return usable.length ? usable[usable.length - 1] : null;
+  }
+
+  function makeCanvas(w, h) {
+    const c = document.createElement("canvas");
+    c.width = Math.max(1, Math.round(w));
+    c.height = Math.max(1, Math.round(h));
+    return c;
+  }
+
+  async function preparePaint() {
+    if (maskTarget || !EDIT_TOOLS.includes(tool)) return;
+    const layer = paintTargetLayer();
+    if (layer?.effects?.original) { teardownPaint();setSendStatus("智能对象保留原件，请使用替换内容或解除保护后落笔");return; }
+    if (!layer) {
+      teardownPaint();
+      if (tool === "text") { $("text-bar").hidden = false; $("tb-font-state").textContent = "无可落笔图层"; }
+      else {
+        $("paint-bar").hidden = false;
+        $("pb-title").textContent = `${PAINT_LABELS[tool]} · 无可落笔图层`;
+        $("pb-layer").textContent = "—";
+      }
+      setSendStatus("当前标签页没有可落笔的图层：先新建一个图层，或选中一个可见且未锁定的图层");
+      return;
+    }
+    const cur = paint.session;
+    if (cur && cur.index === layer.index && layerNodes.has(layer.index)) {
+      rebindPaintNode();
+      if (tool === "text") { $("text-bar").hidden = false; syncTextInputs(); }
+      else updatePaintBar();
+      return;
+    }
+    if (cur) teardownPaint();
+    const w = layer.width || Math.round(canvasSize.w) || 512;
+    const h = layer.height || Math.round(canvasSize.h) || 512;
+    const base = makeCanvas(w, h), stroke = makeCanvas(w, h), view = makeCanvas(w, h);
+    const isVec = layer.format === "svg";
+    if (isVec) {
+      const m = vecModelFor(layer);
+      m.w = base.width;
+      m.h = base.height;
+      drawVectorModel(base.getContext("2d"), m);
+    } else if (layer.src) {
+      try {
+        const img = await loadImage(layer.src);
+        base.getContext("2d").drawImage(img, 0, 0, base.width, base.height);
+      } catch { /* 像素读不到就从全透明开始 */ }
+    }
+    if(maskTarget || !EDIT_TOOLS.includes(tool))return;
+    paint.session = {
+      index: layer.index, name: layer.name, vector: isVec,
+      w: base.width, h: base.height,
+      base, stroke, view, node: null,
+      drawing: null, touched: false, committed: false,
+      curOp: "union", curAlpha: 1, curBlur: 0,
+      strokeColor: paint.fg, brushSize: paint.brush.size,
+      brushAlpha: Math.max(0.05, paint.brush.alpha / 100),
+    };
+    rebindPaintNode();
+    if (tool === "text") { $("text-bar").hidden = false; syncTextInputs(); }
+    else updatePaintBar();
+    setSendStatus(tool === "text"
+      ? `${isVec ? "矢量文字" : "文字"}落笔目标：图层「${layer.name}」${base.width}×${base.height}${layerTransformNote(layer)}`
+      : `落笔目标：图层「${layer.name}」${base.width}×${base.height}${isVec ? "（矢量 SVG：几何存成元素，Ctrl+S 落 .svg）" : ""}`);
+  }
+
+  /** 文字画在图层像素空间，图层被旋转/缩放时字会跟着变——提前说一声，免得以为是 bug。 */
+  function layerTransformNote(layer) {
+    const bits = [];
+    const rot = Number(layer?.rotation) || 0;
+    const sx = Number(layer?.scaleX) || 1, sy = Number(layer?.scaleY) || 1;
+    if (Math.abs(rot) > 0.01) bits.push(`旋转 ${Math.abs(rot % 1) > 0.01 ? rot.toFixed(1) : Math.round(rot)}°`);
+    if (Math.abs(sx - 1) > 0.01 || Math.abs(sy - 1) > 0.01) bits.push(`缩放 ${Math.round(sx * 100)}%`);
+    return bits.length ? `（该图层已${bits.join("、")}，文字会跟着图层一起变）` : "";
+  }
+
+  /**
+   * 让画布节点直接显示本地 canvas。
+   * 落笔期间必须关掉 Konva 滤镜缓存：缓存是「按需重算」的，每笔都 cache 一次太贵，
+   * 而且滤镜会把中间态算成上一帧的结果，看上去像没画上。
+   */
+  function rebindPaintNode() {
+    const s = paint.session;
+    if (!s) return;
+    const node = layerNodes.get(s.index);
+    if (!node) { s.node = null; return; }
+    node.filters([]);
+    node.clearCache();
+    const l=findLayer(s.index);
+    node.image(maskImage(l,s.view));
+    if(l?.effects) applyLayerVisual(node,l);
+    s.node = node;
+    node.getLayer()?.batchDraw();
+  }
+
+  function teardownPaint() {
+    const s = paint.session;
+    // 切工具 / 切标签页前先把没落笔的文字写回，避免白打一遍字
+    if (s && text.items.length) bakeTexts({ reason: "teardown" });
+    $("text-bar").hidden = true;
+    $("paint-bar").hidden = true;
+    text.items = [];
+    text.sel = null;
+    text.drag = null;
+    text.group?.destroyChildren();
+    uiLayer?.batchDraw();
+    if (!s) return;
+    paint.session = null;
+    const layer = findLayer(s.index);
+    const node = layerNodes.get(s.index);
+    if (!layer || !node) return;
+    // 用落笔后的 src 重新挂回节点，并把变换/影调滤镜装回去；矢量层直接用模型重画。
+    if (layer.format === "svg") {
+      node.image(maskImage(layer,vectorCanvasFor(layer)));
+      applyLayerVisual(node, layer);
+      node.getLayer()?.batchDraw();
+    } else if (layer.src) {
+      loadImage(layer.src)
+        .then((img) => { node.image(maskImage(layer,img)); applyLayerVisual(node, layer); node.getLayer()?.batchDraw(); })
+        .catch(() => { applyLayerVisual(node, layer); });
+    } else {
+      applyLayerVisual(node, layer);
+    }
+  }
+
+  /**
+   * 把当前这一笔按布尔运算叠到目标画布上。
+   * 注意：绝不先 clear —— base 自己就是目标，清空后 drawImage(base) 拿到的是空画布，
+   * 会把图层已有像素整层抹掉（最容易写错、而且「看起来像正常」的那个 bug）。
+   */
+  function blendStroke(ctx, s) {
+    if (!s.touched) return;
+    ctx.save();
+    ctx.globalAlpha = s.curAlpha;
+    ctx.globalCompositeOperation = BOOL_GCO[s.curOp] || "source-over";
+    if (s.curBlur > 0 && "filter" in ctx) ctx.filter = `blur(${s.curBlur.toFixed(2)}px)`;
+    ctx.drawImage(s.stroke, 0, 0);
+    ctx.restore();
+  }
+
+  /** 预览 = 底图 + 这一笔；view 是独立画布，清空是安全的。 */
+  function renderPaintView() {
+    const s = paint.session;
+    if (!s) return;
+    const ctx = s.view.getContext("2d");
+    ctx.save();
+    ctx.globalCompositeOperation = "source-over";
+    ctx.globalAlpha = 1;
+    ctx.clearRect(0, 0, s.w, s.h);
+    ctx.drawImage(s.base, 0, 0);
+    ctx.restore();
+    blendStroke(ctx, s);
+    const l=findLayer(s.index);
+    if(s.node && l?.effects){s.node.image(maskImage(l,s.view));applyLayerVisual(s.node,l);}
+    s.node?.getLayer()?.batchDraw();
+  }
+
+  async function commitPaint() {
+    const s = paint.session;
+    if (!s) return null;
+    if (s.vector) return commitVectorPaint();
+    if (s.touched) {
+      // 真正的落笔：把 stroke 合成进 base（此时才不可逆）
+      blendStroke(s.base.getContext("2d"), s);
+      s.stroke.getContext("2d").clearRect(0, 0, s.w, s.h);
+      s.touched = false;
+      s.curAlpha = 1;
+      s.curBlur = 0;
+      s.committed = true;
+      renderPaintView();
+    }
+    const dataUrl = s.base.toDataURL("image/png");
+    const layer = findLayer(s.index);
+    if (layer) layer.src = dataUrl;
+    if (standalone) {
+      setSendStatus(`已落笔到「${s.name}」（独立预览不写盘，导出时才算数）`);
+      return;
+    }
+    try {
+      const r = await callTool("write_layer_pixels", { index: s.index, dataUrl });
+      const done = r?.painted;
+      setSendStatus(`已落笔到「${s.name}」（${done?.width}×${done?.height}，笔触栈深 ${done?.depth ?? "?"}）`);
+    } catch (e) {
+      setSendStatus(`落笔失败：${e.message}`);
+    }
+  }
+
+  /**
+   * 矢量落笔：不发像素，发整份 SVG（几何 + 内嵌模型）。
+   * 服务端把它当内存草稿存着——标签页出现 *，Ctrl+S 才变成磁盘上的 .svg。
+   */
+  async function commitVectorPaint() {
+    const s = paint.session;
+    if (!s) return null;
+    const layer = findLayer(s.index);
+    if (!layer) return null;
+    const model = vecModelFor(layer);
+    const svg = vectorSvgText(model);
+    layer.svg = svg;
+    layer.format = "svg";
+    layer.draft = true;
+    s.committed = true;
+    markUnsaved(s.index);
+    if (standalone) {
+      setSendStatus(`已落笔到「${s.name}」（独立预览不写盘：${model.elements.length} 个矢量图形）`);
+      return null;
+    }
+    try {
+      const r = await callTool("write_layer_svg", { index: s.index, svg });
+      const done = r?.svgPainted;
+      setSendStatus(`已写入矢量层「${s.name}」：${model.elements.length} 个图形（${done?.width}×${done?.height}，内存草稿 · Ctrl+S 存成 .svg）`);
+      return r;
+    } catch (e) {
+      setSendStatus(`矢量落笔失败：${e.message}`);
+      return null;
+    }
+  }
+
+  /** 指针 → 图层本地像素坐标（图层可能被旋转/缩放，必须用节点逆变换，不能只减偏移）。 */
+  function paintLocalPoint() {
+    const s = paint.session;
+    if (!s || !stage) return null;
+    const abs = stage.getPointerPosition();
+    if (!abs) return null;
+    if (!s.node) return toLocal(abs);
+    const p = s.node.getAbsoluteTransform().copy().invert().point(abs);
+    return [p.x, p.y];
+  }
+
+  function stampBrush(p, prev) {
+    const s = paint.session;
+    const ctx = s.stroke.getContext("2d");
+    const size = Math.max(1, paint.brush.size);
+    ctx.save();
+    ctx.globalCompositeOperation = "source-over";
+    ctx.globalAlpha = 1;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.strokeStyle = paint.fg;
+    ctx.fillStyle = paint.fg;
+    if (prev) {
+      ctx.lineWidth = size;
+      ctx.beginPath();
+      ctx.moveTo(prev[0], prev[1]);
+      ctx.lineTo(p[0], p[1]);
+      ctx.stroke();
+    } else {
+      ctx.beginPath();
+      ctx.arc(p[0], p[1], size / 2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+    s.touched = true;
+  }
+
+  function drawShape(a, b) {
+    const s = paint.session;
+    const ctx = s.stroke.getContext("2d");
+    ctx.clearRect(0, 0, s.w, s.h);
+    const cfg = paint.shape;
+    const x = Math.min(a[0], b[0]), y = Math.min(a[1], b[1]);
+    const w = Math.abs(b[0] - a[0]), h = Math.abs(b[1] - a[1]);
+    ctx.save();
+    ctx.globalCompositeOperation = "source-over";
+    ctx.globalAlpha = 1;
+    ctx.beginPath();
+    if (cfg.kind === "rect") ctx.rect(x, y, Math.max(w, 0.5), Math.max(h, 0.5));
+    else if (cfg.kind === "ellipse") ctx.ellipse(x + w / 2, y + h / 2, Math.max(0.5, w / 2), Math.max(0.5, h / 2), 0, 0, Math.PI * 2);
+    else { ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); }
+    if (cfg.kind === "line") {
+      ctx.lineCap = "round";
+      ctx.lineWidth = Math.max(1, cfg.width || 2);
+      ctx.strokeStyle = paint.fg;
+      ctx.stroke();
+    } else {
+      if (cfg.fill) { ctx.fillStyle = paint.fg; ctx.fill(); }
+      if (cfg.stroke && cfg.width > 0) { ctx.lineWidth = cfg.width; ctx.strokeStyle = paint.bg; ctx.stroke(); }
+    }
+    ctx.restore();
+    s.touched = w > 1 || h > 1;
+  }
+
+  function drawGradient(a, b) {
+    const s = paint.session;
+    const ctx = s.stroke.getContext("2d");
+    ctx.clearRect(0, 0, s.w, s.h);
+    const cfg = paint.gradient;
+    ctx.save();
+    ctx.globalCompositeOperation = "source-over";
+    ctx.globalAlpha = 1;
+    let grad;
+    if (cfg.kind === "radial") {
+      const r = Math.max(1, Math.hypot(b[0] - a[0], b[1] - a[1]));
+      grad = ctx.createRadialGradient(a[0], a[1], 0, a[0], a[1], r);
+    } else {
+      grad = ctx.createLinearGradient(a[0], a[1], b[0], b[1]);
+    }
+    grad.addColorStop(0, paint.fg);
+    grad.addColorStop(1, cfg.toAlpha ? hexToRgba(paint.fg, 0) : paint.bg);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, s.w, s.h);
+    ctx.restore();
+    s.touched = Math.hypot(b[0] - a[0], b[1] - a[1]) > 1;
+    s.curOp = cfg.atop ? "atop" : "union";
+  }
+
+  /** 扫描线种子填充：只返回区域掩码，颜色在合成阶段由 stroke 图层提供，便于复用布尔运算。 */
+  function floodMask(data, W, H, sx, sy, tolerance) {
+    const tol = Math.max(0, Math.min(100, tolerance)) / 100 * 510;
+    const at = (x, y) => (y * W + x) * 4;
+    const si = at(sx, sy);
+    const sr = data[si], sg = data[si + 1], sb = data[si + 2], sa = data[si + 3];
+    const near = (i) => Math.abs(data[i] - sr) + Math.abs(data[i + 1] - sg) + Math.abs(data[i + 2] - sb) + Math.abs(data[i + 3] - sa) <= tol;
+    const mask = new Uint8Array(W * H);
+    if (!near(si)) return mask;
+    const stack = [[sx, sy]];
+    while (stack.length) {
+      const [x0, y] = stack.pop();
+      const row = y * W;
+      let xl = x0;
+      while (xl >= 0 && !mask[row + xl] && near((row + xl) * 4)) xl--;
+      xl++;
+      let xr = x0;
+      while (xr < W && !mask[row + xr] && near((row + xr) * 4)) xr++;
+      xr--;
+      if (xl > xr) continue;
+      for (let x = xl; x <= xr; x++) mask[row + x] = 1;
+      for (const ny of [y - 1, y + 1]) {
+        if (ny < 0 || ny >= H) continue;
+        const nrow = ny * W;
+        let inSpan = false;
+        for (let x = xl; x <= xr; x++) {
+          const ok = !mask[nrow + x] && near((nrow + x) * 4);
+          if (ok && !inSpan) { stack.push([x, ny]); inSpan = true; }
+          else if (!ok) inSpan = false;
+        }
+      }
+    }
+    return mask;
+  }
+
+  function doFill(p) {
+    const s = paint.session;
+    const x = Math.round(p[0]), y = Math.round(p[1]);
+    if (x < 0 || y < 0 || x >= s.w || y >= s.h) { setSendStatus("点在图层外面了"); return false; }
+    const baseCtx = s.base.getContext("2d");
+    const img = baseCtx.getImageData(0, 0, s.w, s.h);
+    let mask;
+    if (paint.fill.contiguous) {
+      mask = floodMask(img.data, s.w, s.h, x, y, paint.fill.tol);
+    } else {
+      mask = new Uint8Array(s.w * s.h);
+      const tol = Math.max(0, Math.min(100, paint.fill.tol)) / 100 * 510;
+      const si = (y * s.w + x) * 4;
+      for (let i = 0; i < mask.length; i++) {
+        const o = i * 4;
+        const d = Math.abs(img.data[o] - img.data[si]) + Math.abs(img.data[o + 1] - img.data[si + 1])
+          + Math.abs(img.data[o + 2] - img.data[si + 2]) + Math.abs(img.data[o + 3] - img.data[si + 3]);
+        if (d <= tol) mask[i] = 1;
+      }
+    }
+    let count = 0;
+    for (let i = 0; i < mask.length; i++) if (mask[i]) count++;
+    if (!count) { setSendStatus("容差内没有可填充的区域（试试调大容差）"); return false; }
+    const paintImg = new ImageData(s.w, s.h);
+    const [r, g, b] = hexToRgbTuple(paint.fg);
+    for (let i = 0; i < mask.length; i++) {
+      if (!mask[i]) continue;
+      const o = i * 4;
+      paintImg.data[o] = r; paintImg.data[o + 1] = g; paintImg.data[o + 2] = b; paintImg.data[o + 3] = 255;
+    }
+    const strokeCtx = s.stroke.getContext("2d");
+    strokeCtx.clearRect(0, 0, s.w, s.h);
+    strokeCtx.putImageData(paintImg, 0, 0);
+    s.touched = true;
+    s.curOp = paint.boolOp;
+    s.curAlpha = 1;
+    s.curBlur = 0;
+    setSendStatus(`填充 ${count} 个像素（${BOOL_LABELS[paint.boolOp] || paint.boolOp}）`);
+    commitPaint().catch(() => {});
+    return true;
+  }
+
+  let maskTarget=null,maskDrawing=null,maskSaving=false,hoverPoint=null;
+  function updateRing(){
+    const ring=$("brush-ring"),host=$("stage-host");
+    const active=tool==="brush" && !!hoverPoint && !!stage;
+    host.classList.toggle("round-brush",active);
+    ring.hidden=!active;
+    if(!active)return;
+    const node=layerNodes.get(maskTarget?.index??paint.session?.index??selectedIndex);
+    const scale=node?.getAbsoluteScale()||stage.scale();
+    const size=maskDrawing?.size??paint.brush.size;
+    Object.assign(ring.style,{left:hoverPoint.x+"px",top:hoverPoint.y+"px",
+      width:Math.max(3,size*Math.abs(scale.x))+"px",height:Math.max(3,size*Math.abs(scale.y))+"px",
+      transform:"translate(-50%,-50%) rotate("+(node?.getAbsoluteRotation()||0)+"deg)"});
+  }
+  $("stage-host").addEventListener("mousemove",e=>{
+    hoverPoint={x:e.clientX,y:e.clientY};
+    if(tool==="brush")updateRing();
+  });
+  $("stage-host").addEventListener("mouseleave",()=>{hoverPoint=null;updateRing();});
+  $("mask-mode").onchange=e=>{if(maskTarget)maskTarget.mode=e.target.value;};
+  $("mask-invert").onclick=()=>studioRun(async()=>{
+    const target=maskTarget;
+    if(!target||maskDrawing||maskSaving)throw Error("请等待当前笔触保存");
+    const {index,id}=target,fx=findLayer(index).effects;
+    const mask=id?fx?.adjustments?.find(a=>a.id===id)?.mask:fx?.mask;
+    const args=mask?{action:"invertMask"}:{action:"mask",color:"black"};
+    const r=await callTool("layer_effects",{index,...(id?{id}:{}),...args});
+    if(maskTarget!==target)return;
+    applyState(r.structuredContent);
+    target.mode=mask?.invert?"hide":"reveal";
+    $("mask-mode").value=target.mode;
+  });
+  $("mask-done").onclick=()=>setTool(null);
+  function beginMask(){
+    if(maskSaving){setSendStatus("正在保存上一笔，请稍候");return;}
+    const {index,mode,id}=maskTarget,l=findLayer(index),node=layerNodes.get(index);
+    if(!node?.maskSource||!l||l.locked||!layerShown(l)){setSendStatus("请先解锁并显示目标图层");return;}
+    if(id&&!l.effects?.adjustments?.find(a=>a.id===id)?.enabled){setSendStatus("请先启用调整层");return;}
+    maskDrawing={index,mode,id,buffers:{},size:paint.brush.size,points:[]};
+    moveMask();
+  }
+  function moveMask(){
+    const d=maskDrawing,node=layerNodes.get(d.index);
+    const p=vecLocalOf(node,stage.getPointerPosition())?.map(round1);
+    if(!p)return;
+    const last=d.points.at(-1);
+    if(last && Math.hypot(p[0]-last[0],p[1]-last[1])<0.5)return;
+    if(d.points.length>=8192){finishMask();return;}
+    d.points.push(p);
+    if(d.frame)return;
+    d.frame=requestAnimationFrame(()=>{
+      d.frame=null;
+      if(maskDrawing!==d || layerNodes.get(d.index)!==node)return;
+      const l=findLayer(d.index),owner=d.id?l.effects.adjustments.find(a=>a.id===d.id):l.effects;
+      const mask=owner?.mask||{};
+      const mode=mask.invert?(d.mode==="hide"?"reveal":"hide"):d.mode;
+      const preview={...mask,enabled:true,strokes:[...(mask.strokes||[]),{...d,mode}]};
+      if(d.id){
+        const adjustments=l.effects.adjustments.map(a=>a.id===d.id?{...a,mask:preview}:a);
+        applyLayerVisual(node,{...l,effects:{...l.effects,adjustments}});
+      }else{
+        node.updateCut?.(preview);
+        node.image(maskImage({...l,effects:{mask:preview}},node.maskSource,d.buffers));
+        applyLayerVisual(node,l);
+      }
+      node.getLayer()?.batchDraw();
+    });
+  }
+  async function finishMask(){
+    const d=maskDrawing,doc=activeDocId,hash=sessionHash;
+    maskDrawing=null;
+    if(!d?.points.length)return;
+    maskSaving=true;
+    try{
+      const r=await callTool("layer_effects",{action:"paintMask",...(d.id?{id:d.id}:{}),index:d.index,mode:d.mode,size:d.size,points:d.points});
+      if(doc===activeDocId && hash===sessionHash){
+        applyState(r.structuredContent);
+        setSendStatus("已保存蒙版笔触");
+      }
+    }catch(e){renderLayers();setSendStatus("蒙版未保存："+e.message);}
+    finally{maskSaving=false;}
+  }
+
+  function startStroke() {
+    const s = paint.session;
+    if (!s) { setSendStatus("图层还没准备好，稍等一下再落笔"); return; }
+    const p = paintLocalPoint();
+    if (!p) return;
+    if (s.vector && tool === "fill") {
+      setSendStatus("填充是纯像素操作：矢量层点「转位图」把这一层栅格化之后就能用填充（原来那层 .svg 会保留）");
+      return;
+    }
+    if (s.vector && tool !== "gradient" && paint.boolOp !== "union") {
+      setSendStatus(`矢量层只支持「合并」：${BOOL_LABELS[paint.boolOp]} 要作用在像素上，先把这一层转位图`);
+      return;
+    }
+    s.stroke.getContext("2d").clearRect(0, 0, s.w, s.h);
+    s.touched = false;
+    s.committed = false;
+    s.curOp = paint.boolOp;
+    s.curAlpha = tool === "brush" ? Math.max(0.05, paint.brush.alpha / 100) : 1;
+    s.curBlur = tool === "brush" && paint.brush.hardness < 100
+      ? Math.max(0.4, (1 - paint.brush.hardness / 100) * paint.brush.size * 0.3)
+      : 0;
+    // 落笔期间改颜色/改粗细不该影响这一笔：开头就把参数记住（矢量元素直接引用这份快照）
+    s.strokeColor = paint.fg;
+    s.brushSize = paint.brush.size;
+    s.brushAlpha = s.curAlpha;
+    if (tool === "fill") { doFill(p); return; }
+    s.drawing = { start: p, last: p, end: p, pts: [p] };
+    if (tool === "brush") stampBrush(p, null);
+    renderPaintView();
+  }
+
+  function moveStroke() {
+    const s = paint.session;
+    if (!s || !s.drawing) return;
+    const p = paintLocalPoint();
+    if (!p) return;
+    s.drawing.end = p;
+    if (tool === "brush") {
+      stampBrush(p, s.drawing.last);
+      const last = s.drawing.pts[s.drawing.pts.length - 1];
+      // 1px 内不记点：SVG 路径点少一半，画出来没区别
+      if (!last || Math.hypot(p[0] - last[0], p[1] - last[1]) >= 1) s.drawing.pts.push(p);
+      s.drawing.last = p;
+      renderPaintView();
+      return;
+    }
+    if (tool === "shape") { drawShape(s.drawing.start, p); renderPaintView(); return; }
+    if (tool === "gradient") { drawGradient(s.drawing.start, p); renderPaintView(); return; }
+  }
+
+  /** 把刚画完的这一笔转成矢量元素（矢量层专用）。 */
+  function commitVectorStroke(d) {
+    const s = paint.session;
+    const layer = findLayer(s.index);
+    if (!layer) return;
+    const model = vecModelFor(layer);
+    if (tool === "brush") {
+      if (!d.pts.length) return;
+      pushVectorElement(model, {
+        t: "path", pts: d.pts.map((p) => [round1(p[0]), round1(p[1])]),
+        stroke: s.strokeColor, width: s.brushSize, alpha: s.brushAlpha,
+      });
+    } else if (tool === "shape") {
+      const el = shapeElement(d.start, d.end);
+      if (!el) return;
+      pushVectorElement(model, el);
+    } else if (tool === "gradient") {
+      pushVectorElement(model, gradientElement(d.start, d.end));
+    } else {
+      return;
+    }
+    s.stroke.getContext("2d").clearRect(0, 0, s.w, s.h);
+    s.touched = false;
+    rerenderVectorSession();
+    commitPaint().catch(() => {});
+  }
+
+  function shapeElement(a, b) {
+    const cfg = paint.shape;
+    const x = Math.min(a[0], b[0]), y = Math.min(a[1], b[1]);
+    const w = Math.abs(b[0] - a[0]), h = Math.abs(b[1] - a[1]);
+    const fill = cfg.fill ? paint.fg : null;
+    const stroke = cfg.stroke && cfg.width > 0 ? paint.bg : null;
+    if (cfg.kind === "line") {
+      if (w < 1 && h < 1) return null;
+      return { t: "line", x1: round1(a[0]), y1: round1(a[1]), x2: round1(b[0]), y2: round1(b[1]), stroke: paint.fg, sw: Math.max(1, cfg.width || 2), alpha: 1 };
+    }
+    if (w < 1 && h < 1) return null;
+    if (cfg.kind === "ellipse") return { t: "ellipse", cx: round1(x + w / 2), cy: round1(y + h / 2), rx: round1(Math.max(0.5, w / 2)), ry: round1(Math.max(0.5, h / 2)), fill, stroke, sw: cfg.width, alpha: 1 };
+    return { t: "rect", x: round1(x), y: round1(y), w: round1(Math.max(0.5, w)), h: round1(Math.max(0.5, h)), fill, stroke, sw: cfg.width, alpha: 1 };
+  }
+
+  function gradientElement(a, b) {
+    const s = paint.session;
+    const cfg = paint.gradient;
+    const el = {
+      t: "gradient", kind: cfg.kind === "radial" ? "radial" : "linear",
+      x: 0, y: 0, w: s.w, h: s.h,
+      x1: round1(a[0]), y1: round1(a[1]), x2: round1(b[0]), y2: round1(b[1]),
+      from: paint.fg, to: cfg.toAlpha ? hexToRgba(paint.fg, 0) : paint.bg, alpha: 1,
+    };
+    if (el.kind === "radial") el.r = round1(Math.max(1, Math.hypot(b[0] - a[0], b[1] - a[1])));
+    return el;
+  }
+
+  function endStroke() {
+    const s = paint.session;
+    if (!s || !s.drawing) return;
+    const d = s.drawing;
+    s.drawing = null;
+    if (!s.touched) { renderPaintView(); return; }
+    if (s.vector) { commitVectorStroke(d); return; }
+    commitPaint().catch(() => {});
+  }
+
+  async function undoPaint() {
+    if (standalone) { setSendStatus("独立预览没有笔触栈；重新进入工具会从磁盘像素重建"); return; }
+    try {
+      const r = await callTool("undo_layer_paint", {});
+      const res = r?.paintUndo;
+      if (!res?.restored) { setSendStatus("没有可回退的笔触"); return; }
+      setSendStatus(`已回退图层 index=${res.index} 的上一笔（剩余栈深 ${res.depth}）`);
+      await refresh();
+      // 内容变了：会话里的 base canvas 是旧的，必须重建（矢量层更是整份模型重画）
+      teardownPaint();
+      if (EDIT_TOOLS.includes(tool)) { await preparePaint(); if (tool === "text") enterText(); }
+    } catch (e) { setSendStatus(`回退失败：${e.message}`); }
+  }
+
+  // ---- 落笔工具条 ----
+  function updatePaintBar() {
+    const bar = $("paint-bar");
+    const on = PAINT_TOOLS.includes(tool);
+    bar.classList.toggle("masking",!!maskTarget);
+    bar.hidden = !on;
+    if (!on) return;
+    $("pb-title").textContent = PAINT_LABELS[tool] || "落笔";
+    for (const group of bar.querySelectorAll(".pb-group")) {
+      const key = group.dataset.for;
+      group.hidden = maskTarget ? !["mask","brush"].includes(key) : !(key === tool || (key === "boolean" && tool !== "gradient"));
+    }
+    const s = paint.session;
+    $("pb-layer").textContent = s ? `${s.name} · ${s.w}×${s.h}` : "未选中图层";
+    $("pb-undo").disabled = !!standalone;
+    // 矢量层：显示「转位图」，并把填充的入口说明白（填充只对像素生效）
+    const vec = !!s?.vector;
+    $("pb-title").textContent = `${PAINT_LABELS[tool] || "落笔"}${vec ? " · 矢量" : ""}`;
+    $("pb-raster").hidden = !vec;
+    if(maskTarget){
+      $("pb-title").textContent=maskTarget.id?"调整层蒙版":"蒙版画笔";
+      $("pb-layer").textContent=findLayer(maskTarget.index).name;
+    }
+  }
+
+  function syncPaintInputs() {
+    $("pb-brush-size").value = String(paint.brush.size);
+    $("pb-brush-hard").value = String(paint.brush.hardness);
+    $("pb-brush-hard-v").textContent = String(paint.brush.hardness);
+    $("pb-brush-alpha").value = String(paint.brush.alpha);
+    $("pb-brush-alpha-v").textContent = String(paint.brush.alpha);
+    $("pb-stroke-w").value = String(paint.shape.width);
+    $("pb-fill-on").setAttribute("aria-pressed", String(paint.shape.fill));
+    $("pb-stroke-on").setAttribute("aria-pressed", String(paint.shape.stroke));
+    $("pb-tol").value = String(paint.fill.tol);
+    $("pb-tol-v").textContent = String(paint.fill.tol);
+    $("pb-contiguous").checked = paint.fill.contiguous;
+    $("pb-grad-alpha").checked = paint.gradient.toAlpha;
+    $("pb-grad-atop").checked = paint.gradient.atop;
+    $("pb-bool").value = paint.boolOp;
+    for (const b of document.querySelectorAll("[data-shape]")) b.setAttribute("aria-pressed", String(b.dataset.shape === paint.shape.kind));
+    for (const b of document.querySelectorAll("[data-grad]")) b.setAttribute("aria-pressed", String(b.dataset.grad === paint.gradient.kind));
+  }
+
+  // ================= 文字：字体库 + 可编辑文字框 =================
+  // 与画笔同一条落笔路径：先在本地 canvas 上排版渲染，落笔时整层 PNG 写回（write_layer_pixels），
+  // 服务端看到的始终是真实像素。字体分两层：
+  //   · 系统字体（免联网，跨平台保留字族名，缺字由系统回退）
+  //   · 开源字体（SIL OFL 1.1，可商用；按需从 CDN 取 woff2，失败自动回退系统字体并在工具条上提示）
+  const FONT_CDN = "https://cdn.jsdelivr.net/npm/";
+  const FONT_SAMPLE = "Aa文字设计字体库0123";
+  const FONT_LIBRARY = [
+    { id: "sans", label: "系统黑体", kind: "system", license: "系统内置", weights: [400, 700],
+      family: '-apple-system,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC","Source Han Sans SC","WenQuanYi Micro Hei",sans-serif' },
+    { id: "serif", label: "系统宋体", kind: "system", license: "系统内置", weights: [400, 700],
+      family: '"Songti SC","STSong","SimSun","Noto Serif CJK SC","Source Han Serif SC",Georgia,serif' },
+    { id: "kai", label: "系统楷体", kind: "system", license: "系统内置", weights: [400],
+      family: '"Kaiti SC","STKaiti","KaiTi","AR PL UKai CN","Noto Serif CJK SC",serif' },
+    { id: "yuanti", label: "系统圆体", kind: "system", license: "系统内置", weights: [400],
+      family: '"Yuanti SC","YouYuan","PingFang SC","Microsoft YaHei",sans-serif' },
+    { id: "mono", label: "系统等宽", kind: "system", license: "系统内置", weights: [400, 700],
+      family: 'ui-monospace,Menlo,Consolas,"DejaVu Sans Mono","Noto Sans Mono CJK SC",monospace' },
+    { id: "noto-sans-sc", label: "思源黑体 Noto Sans SC", kind: "web", license: "SIL OFL 1.1",
+      pkg: "@fontsource/noto-sans-sc@5", family: '"Noto Sans SC"', weights: [400, 700] },
+    { id: "noto-serif-sc", label: "思源宋体 Noto Serif SC", kind: "web", license: "SIL OFL 1.1",
+      pkg: "@fontsource/noto-serif-sc@5", family: '"Noto Serif SC"', weights: [400, 700] },
+    { id: "lxgw-wenkai", label: "霞鹜文楷 LXGW WenKai", kind: "web", license: "SIL OFL 1.1",
+      pkg: "lxgw-wenkai-webfont@1.7.0", family: '"LXGW WenKai"', weights: [400, 700],
+      css: ["lxgwwenkai-regular.css", "lxgwwenkai-bold.css"] },
+    { id: "zcool-kuaile", label: "站酷快乐体 ZCOOL KuaiLe", kind: "web", license: "SIL OFL 1.1",
+      pkg: "@fontsource/zcool-kuaile@5", family: '"ZCOOL KuaiLe"', weights: [400] },
+    { id: "zcool-xiaowei", label: "站酷小薇 ZCOOL XiaoWei", kind: "web", license: "SIL OFL 1.1",
+      pkg: "@fontsource/zcool-xiaowei@5", family: '"ZCOOL XiaoWei"', weights: [400] },
+    { id: "ma-shan-zheng", label: "马善政毛笔楷书", kind: "web", license: "SIL OFL 1.1",
+      pkg: "@fontsource/ma-shan-zheng@5", family: '"Ma Shan Zheng"', weights: [400] },
+    { id: "inter", label: "Inter（西文）", kind: "web", license: "SIL OFL 1.1",
+      pkg: "@fontsource/inter@5", family: 'Inter,"Noto Sans SC"', weights: [400, 700] },
+    { id: "jetbrains-mono", label: "JetBrains Mono（等宽）", kind: "web", license: "SIL OFL 1.1",
+      pkg: "@fontsource/jetbrains-mono@5", family: '"JetBrains Mono",ui-monospace,monospace', weights: [400, 700] },
+    { id: "bebas-neue", label: "Bebas Neue（标题）", kind: "web", license: "SIL OFL 1.1",
+      pkg: "@fontsource/bebas-neue@5", family: '"Bebas Neue","Noto Sans SC",sans-serif', weights: [400] },
+  ];
+  const fontStatus = new Map();     // id -> loading | ready | failed
+  const fontCssReady = new Map();   // id -> Promise<boolean>
+  const text = { items: [], sel: null, drag: null, seq: 0, group: null };
+  const measureCtx = makeCanvas(8, 8).getContext("2d");
+
+  const fontEntry = (id) => FONT_LIBRARY.find((f) => f.id === id) || FONT_LIBRARY[0];
+
+  function paintFontState(fontId) {
+    const el = $("tb-font-state");
+    if (!el) return;
+    const entry = fontEntry(fontId);
+    const state = fontStatus.get(entry.id) || "idle";
+    if (entry.kind === "system") { el.textContent = "系统字体 · 免联网"; el.className = "tb-state"; }
+    else if (state === "ready") { el.textContent = `${entry.license} · 已加载`; el.className = "tb-state ok"; }
+    else if (state === "loading") { el.textContent = "字体加载中…"; el.className = "tb-state"; }
+    else if (state === "failed") { el.textContent = "字体加载失败 · 回退系统字体"; el.className = "tb-state warn"; }
+    else { el.textContent = `${entry.license} · 首次使用需联网`; el.className = "tb-state"; }
+    el.title = `${entry.label} · ${entry.license}`;
+  }
+
+  /** 注入字体 CSS（每个字族只注入一次），返回「CSS 是否真的加载成功」的 Promise。
+   *  必须先等 @font-face 注册好，document.fonts.load 才认得这个字族——否则会误判成加载失败。 */
+  function loadFontCss(entry) {
+    if (entry.kind !== "web") return Promise.resolve(true);
+    if (fontCssReady.has(entry.id)) return fontCssReady.get(entry.id);
+    const files = entry.css || ["index.css", ...(entry.weights.includes(700) ? ["700.css"] : [])];
+    const tasks = files.map((file) => new Promise((resolve) => {
+      const link = document.createElement("link");
+      link.rel = "stylesheet";
+      link.href = `${FONT_CDN}${entry.pkg}/${file}`;
+      link.dataset.fontId = entry.id;
+      link.addEventListener("load", () => resolve(true));
+      link.addEventListener("error", () => resolve(false));
+      document.head.appendChild(link);
+      setTimeout(() => resolve(false), 8000);   // 网络挂住时别把界面卡死
+    }));
+    const ready = Promise.all(tasks).then((results) => results.some(Boolean));
+    fontCssReady.set(entry.id, ready);
+    return ready;
+  }
+
+  function withTimeout(promise, ms) {
+    return Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), ms))]);
+  }
+
+  /** 确保字体可用（首次会下载 woff2）。返回是否真的用上了这个字体。 */
+  async function ensureFont(entry, sample = FONT_SAMPLE) {
+    if (!entry || entry.kind === "system") return true;
+    if (fontStatus.get(entry.id) === "ready") return true;
+    fontStatus.set(entry.id, "loading");
+    if (activeTextProps().fontId === entry.id) paintFontState(entry.id);
+    const cssOk = await loadFontCss(entry);
+    let faces = 0;
+    if (cssOk) {
+      for (let attempt = 0; attempt < 2 && !faces; attempt++) {
+        for (const weight of entry.weights) {
+          try {
+            const loaded = await withTimeout(document.fonts.load(`${weight} 48px ${entry.family}`, sample), 6000);
+            faces += loaded?.length || 0;
+          } catch { /* 单个字重失败不致命：浏览器会合成，或整族回退 */ }
+        }
+        if (!faces) await new Promise((r) => setTimeout(r, 260));
+      }
+    }
+    const ok = faces > 0;
+    fontStatus.set(entry.id, ok ? "ready" : "failed");
+    if (activeTextProps().fontId === entry.id) { paintFontState(entry.id); drawTextPreview(); }
+    return ok;
+  }
+
+  let fontTimer = 0;
+  function scheduleFontLoad(props) {
+    const entry = fontEntry(props.fontId);
+    if (entry.kind === "system") return;
+    clearTimeout(fontTimer);
+    fontTimer = setTimeout(() => {
+      ensureFont(entry, `${FONT_SAMPLE}${props.text || ""}`.slice(0, 64)).catch(() => {});
+    }, 240);
+  }
+
+  // ---- 文字排版：内容按 \n 分行，字间距逐字绘制，下划线/删除线按字号比例画线 ----
+  function textLines(p) { return String(p.text ?? "").replace(/\r\n?/g, "\n").split("\n"); }
+
+  function textFontCss(p) {
+    const weight = Math.max(100, Math.min(900, Number(p.weight) || 400));
+    return `${p.italic ? "italic " : ""}${weight} ${Math.max(1, Number(p.size) || 12)}px ${fontEntry(p.fontId).family}`;
+  }
+
+  function textMetrics(ctx, item) {
+    const p = item.props;
+    const lines = textLines(p);
+    const letter = Number(p.letter) || 0;
+    ctx.save();
+    ctx.font = textFontCss(p);
+    const widths = lines.map((line) => {
+      let w = 0;
+      for (const ch of line) w += ctx.measureText(ch).width + letter;
+      return line.length ? Math.max(0, w - letter) : 0;
+    });
+    ctx.restore();
+    const size = Math.max(1, Number(p.size) || 12);
+    const lineH = size * Math.max(0.5, Math.min(4, Number(p.lineHeight) || 1.35));
+    // 空文字框也要看得见（1px 宽的框等于看不见）：按一个字的宽度给个占位
+    const empty = !lines.some((line) => line.length);
+    const w = empty ? Math.max(1, size * 1.1) : Math.max(1, ...widths);
+    return { lines, widths, w, h: Math.max(1, lineH * Math.max(1, lines.length)), lineH, size };
+  }
+
+  /**
+   * 把一段文字画进目标 ctx。
+   * 先画到离屏 canvas（描边/下划线/删除线都在里面），再整体 drawImage 一次：
+   * 这样阴影只作用一次（否则逐字描边+填充会让阴影像素叠两遍），透明度也不会被重复乘。
+   */
+  function paintTextBlock(ctx, item) {
+    const p = item.props;
+    const m = textMetrics(ctx, item);
+    const strokeW = Math.max(0, Number(p.strokeWidth) || 0);
+    const sh = p.shadow || {};
+    const shadowPad = sh.on ? Math.ceil((Number(sh.blur) || 0) + Math.abs(Number(sh.dx) || 0) + Math.abs(Number(sh.dy) || 0)) : 0;
+    const pad = Math.ceil(strokeW / 2) + shadowPad + 2;
+    const layer = makeCanvas(m.w + pad * 2, m.h + pad * 2);
+    const tc = layer.getContext("2d");
+    tc.font = textFontCss(p);
+    tc.textBaseline = "middle";
+    tc.textAlign = "left";
+    // 颜色优先取元素里烘焙过的值：矢量层落盘后再读回来，颜色不能跟着当前前景色跑
+    tc.fillStyle = p.color || paint.fg;
+    tc.strokeStyle = p.strokeColor || paint.bg;
+    tc.lineWidth = strokeW;
+    tc.lineJoin = "round";
+    tc.miterLimit = 2;
+    const letter = Number(p.letter) || 0;
+    const rule = Math.max(1, Math.round(m.size * 0.055));
+    m.lines.forEach((line, i) => {
+      const lw = m.widths[i];
+      const x0 = pad + (p.align === "center" ? (m.w - lw) / 2 : p.align === "right" ? m.w - lw : 0);
+      const cy = pad + (i + 0.5) * m.lineH;
+      let x = x0;
+      for (const ch of line) {
+        if (strokeW > 0) tc.strokeText(ch, x, cy);
+        tc.fillText(ch, x, cy);
+        x += tc.measureText(ch).width + letter;
+      }
+      const baseline = cy + m.size * 0.32;
+      if (p.underline && lw > 0) tc.fillRect(x0, baseline + m.size * 0.1, lw, rule);
+      if (p.strike && lw > 0) tc.fillRect(x0, baseline - m.size * 0.26, lw, rule);
+    });
+    ctx.save();
+    ctx.globalAlpha = Math.max(0.02, Math.min(1, (Number(p.opacity) ?? 100) / 100));
+    ctx.globalCompositeOperation = "source-over";
+    ctx.translate(item.x + m.w / 2, item.y + m.h / 2);
+    if (Number(p.rotate)) ctx.rotate((Number(p.rotate) * Math.PI) / 180);
+    ctx.translate(-m.w / 2, -m.h / 2);
+    if (sh.on) {
+      ctx.shadowColor = p.shadowColor || paint.shadowColor;
+      ctx.shadowBlur = Math.max(0, Number(sh.blur) || 0);
+      ctx.shadowOffsetX = Number(sh.dx) || 0;
+      ctx.shadowOffsetY = Number(sh.dy) || 0;
+    }
+    ctx.drawImage(layer, -pad, -pad);
+    ctx.restore();
+    return m;
+  }
+
+  function drawTextPreview() {
+    const s = paint.session;
+    if (!s) return;
+    const ctx = s.stroke.getContext("2d");
+    ctx.clearRect(0, 0, s.w, s.h);
+    let any = false;
+    for (const item of text.items) {
+      if (!String(item.props.text || "").trim()) continue;
+      paintTextBlock(ctx, item);
+      any = true;
+    }
+    s.touched = any;
+    s.curOp = paint.boolOp;
+    s.curAlpha = 1;
+    s.curBlur = 0;
+    renderPaintView();
+    drawTextFrame();
+  }
+
+  /** 文字框：选中显示实线 + 四角点，未选中显示虚线，便于同时摆几段字。
+   *  文字画在图层本地像素空间里（落笔画布就是这个空间），所以框也要带上图层自身的
+   *  位移/旋转/缩放，否则带变换的图层上「框」和「字」会分开。 */
+  function drawTextFrame() {
+    if (!uiLayer || !stage || stage.isDestroyed?.()) return;
+    if (!text.group) { text.group = new Konva.Group({ name: "text-group", listening: false }); uiLayer.add(text.group); }
+    if (!text.space) { text.space = new Konva.Group({ name: "text-space", listening: false }); text.group.add(text.space); }
+    text.space.destroyChildren();
+    if (tool !== "text") { uiLayer.batchDraw(); return; }
+    const node = paint.session?.node;
+    if (node) {
+      text.space.setAttrs({
+        x: node.x(), y: node.y(), offsetX: node.offsetX(), offsetY: node.offsetY(),
+        rotation: node.rotation(), scaleX: node.scaleX(), scaleY: node.scaleY(),
+      });
+    }
+    const s = (stage.scaleX() || 1) * Math.abs(node?.scaleX() || 1);
+    for (const item of text.items) {
+      const m = textMetrics(measureCtx, item);
+      const on = item.id === text.sel;
+      const g = new Konva.Group({ x: item.x + m.w / 2, y: item.y + m.h / 2, rotation: Number(item.props.rotate) || 0, listening: false });
+      g.add(new Konva.Rect({
+        x: -m.w / 2, y: -m.h / 2, width: m.w, height: m.h,
+        stroke: on ? "#8daeff" : "#ffffff8c", strokeWidth: (on ? 1.5 : 1) / s,
+        dash: on ? undefined : [4 / s, 3 / s], listening: false,
+      }));
+      if (on) {
+        for (const [hx, hy] of [[-m.w / 2, -m.h / 2], [m.w / 2, -m.h / 2], [m.w / 2, m.h / 2], [-m.w / 2, m.h / 2]]) {
+          g.add(new Konva.Rect({ x: hx - 3 / s, y: hy - 3 / s, width: 6 / s, height: 6 / s, fill: "#8daeff", listening: false }));
+        }
+      }
+      text.space.add(g);
+    }
+    uiLayer.batchDraw();
+  }
+
+  function activeTextProps() {
+    return text.items.find((i) => i.id === text.sel)?.props || paint.text;
+  }
+
+  function newTextItem(x, y, content = "") {
+    const props = JSON.parse(JSON.stringify(paint.text));
+    props.text = content;
+    return { id: `t${++text.seq}`, x, y, props };
+  }
+
+  function syncTextInputs() {
+    const p = activeTextProps();
+    const ae = document.activeElement;
+    // 正在输入的控件不回写（否则打一半就被格式化/夹断），其余一律跟着当前文字框走
+    const set = (el, v) => { if (el && el !== ae) el.value = v; };
+    set($("tb-text"), p.text || "");
+    set($("tb-font"), p.fontId);
+    set($("tb-size"), String(p.size));
+    set($("tb-weight"), String(p.weight));
+    set($("tb-letter"), String(p.letter));
+    set($("tb-line"), String(p.lineHeight));
+    set($("tb-stroke-w"), String(p.strokeWidth));
+    set($("tb-opacity"), String(p.opacity));
+    set($("tb-rotate"), String(p.rotate));
+    set($("tb-shadow-blur"), String(p.shadow?.blur ?? 10));
+    set($("tb-shadow-dx"), String(p.shadow?.dx ?? 0));
+    set($("tb-shadow-dy"), String(p.shadow?.dy ?? 6));
+    $("tb-bold").setAttribute("aria-pressed", String(Number(p.weight) >= 600));
+    $("tb-italic").setAttribute("aria-pressed", String(!!p.italic));
+    $("tb-underline").setAttribute("aria-pressed", String(!!p.underline));
+    $("tb-strike").setAttribute("aria-pressed", String(!!p.strike));
+    for (const b of document.querySelectorAll("[data-align]")) b.setAttribute("aria-pressed", String(b.dataset.align === p.align));
+    if ($("tb-opacity-v")) $("tb-opacity-v").textContent = String(p.opacity);
+    $("tb-shadow-on").checked = !!p.shadow?.on;
+    if ($("tb-bool").value !== paint.boolOp) $("tb-bool").value = paint.boolOp;
+    $("tb-del").disabled = !text.sel;
+    $("tb-undo").disabled = !!standalone;
+    renderSwatches();
+    paintFontState(p.fontId);
+  }
+
+  /** 改属性：同时写进「默认样式」和当前文字框，下一段文字自然继承同样的样子。 */
+  function setTextProp(key, value) {
+    paint.text[key] = value;
+    const item = text.items.find((i) => i.id === text.sel);
+    if (item) item.props[key] = value;
+    if (key === "fontId") {
+      const entry = fontEntry(value);
+      ensureFont(entry).then((ok) => {
+        if (!ok) setSendStatus(`字体「${entry.label}」没加载成功（可能没联网），已回退系统字体`);
+        drawTextPreview();
+      }).catch(() => {});
+    }
+    drawTextPreview();
+    syncTextInputs();
+  }
+
+  function setTextShadow(patch) {
+    const target = text.items.find((i) => i.id === text.sel);
+    paint.text.shadow = { ...paint.text.shadow, ...patch };
+    if (target) target.props.shadow = { ...(target.props.shadow || {}), ...patch };
+    drawTextPreview();
+    syncTextInputs();
+  }
+
+  function selectTextItem(item, { focus = false } = {}) {
+    text.sel = item ? item.id : null;
+    syncTextInputs();
+    drawTextPreview();
+    if (focus) setTimeout(focusTextInput, 0);
+  }
+
+  function focusTextInput() {
+    const el = $("tb-text");
+    if (!el) return;
+    el.focus();
+    el.setSelectionRange(el.value.length, el.value.length);
+  }
+
+  function newTextAt(x, y) {
+    // 点在画布外时收进边界内，否则字被 clip 掉、用户以为没生效
+    const s = paint.session;
+    const maxX = Math.max(0, (s?.w || 1) - 2), maxY = Math.max(0, (s?.h || 1) - 2);
+    x = Math.max(0, Math.min(x, maxX));
+    y = Math.max(0, Math.min(y, maxY));
+    // 当前选中的文字框还是空的：直接挪过去，避免点几下攒一堆看不见的空框
+    const cur = text.items.find((i) => i.id === text.sel);
+    if (cur && !String(cur.props.text || "").trim()) { cur.x = x; cur.y = y; selectTextItem(cur, { focus: true }); return cur; }
+    const item = newTextItem(x, y, "");
+    text.items.push(item);
+    selectTextItem(item, { focus: true });
+    setSendStatus(`文字框 #${text.items.length}（${Math.round(x)}, ${Math.round(y)}）：输入内容 · 拖动可移动 · Ctrl+Enter 落笔`);
+    return item;
+  }
+
+  /** 几何命中（Konva 命中图对动态叠加层不可靠，与裁剪框一致的做法）；带旋转时先反旋转。 */
+  function hitTextItem(local) {
+    for (let i = text.items.length - 1; i >= 0; i--) {
+      const item = text.items[i];
+      const m = textMetrics(measureCtx, item);
+      let x = local[0], y = local[1];
+      const rot = Number(item.props.rotate) || 0;
+      if (rot) {
+        const cx = item.x + m.w / 2, cy = item.y + m.h / 2, a = (-rot * Math.PI) / 180;
+        const dx = x - cx, dy = y - cy;
+        x = cx + dx * Math.cos(a) - dy * Math.sin(a);
+        y = cy + dx * Math.sin(a) + dy * Math.cos(a);
+      }
+      if (x >= item.x - 4 && x <= item.x + m.w + 4 && y >= item.y - 4 && y <= item.y + m.h + 4) return item;
+    }
+    return null;
+  }
+
+  function onTextDown(e, local) {
+    if (!paint.session) { setSendStatus("当前没有可落笔的图层：先新建图层，或选中一个可见且未锁定的图层"); return; }
+    const hit = hitTextItem(local);
+    if (hit) {
+      selectTextItem(hit, { focus: true });
+      text.drag = { id: hit.id, start: local, origin: { x: hit.x, y: hit.y } };
+    } else {
+      newTextAt(local[0], local[1]);
+    }
+    if (e) e.cancelBubble = true;
+  }
+
+  function moveTextDrag() {
+    const s = paint.session;
+    if (!text.drag || !stage) return;
+    const now = paintLocalPoint();   // 图层本地坐标：与落笔画布同一空间
+    if (!now) return;
+    const item = text.items.find((i) => i.id === text.drag.id);
+    if (!item) return;
+    item.x = text.drag.origin.x + (now[0] - text.drag.start[0]);
+    item.y = text.drag.origin.y + (now[1] - text.drag.start[1]);
+    drawTextPreview();
+  }
+
+  function deleteTextItem() {
+    if (!text.sel) { setSendStatus("先点选一个文字框"); return; }
+    text.items = text.items.filter((i) => i.id !== text.sel);
+    text.sel = text.items.at(-1)?.id || null;
+    syncTextInputs();
+    drawTextPreview();
+    setSendStatus("已删除文字框（还没落笔，图层像素没动）");
+  }
+
+  /** 文字落笔：矢量层写成 <text> 元素（还能再编辑），位图层合成进像素整层写回。 */
+  async function bakeTexts(opts = {}) {
+    const s = paint.session;
+    if (!s || !text.items.length) return;
+    const drawn = text.items.filter((i) => String(i.props.text || "").trim());
+    if (!drawn.length) { text.items = []; text.sel = null; drawTextPreview(); syncTextInputs(); return; }
+    const count = drawn.length;
+    const chars = drawn.reduce((n, i) => n + String(i.props.text || "").replace(/\s/g, "").length, 0);
+    const name = s.name;
+    if (s.vector) {
+      const model = vecModelFor(findLayer(s.index));
+      for (const item of drawn) {
+        pushVectorElement(model, {
+          t: "text", x: item.x, y: item.y,
+          props: { ...JSON.parse(JSON.stringify(item.props)), color: paint.fg, strokeColor: paint.bg, shadowColor: paint.shadowColor },
+        });
+      }
+      text.items = [];
+      text.sel = null;
+      s.stroke.getContext("2d").clearRect(0, 0, s.w, s.h);
+      s.touched = false;
+      rerenderVectorSession();
+      drawTextPreview();
+      syncTextInputs();
+      await commitPaint();
+      setSendStatus(`文字已写进矢量层「${name}」：${count} 段 ${chars} 字（仍是可编辑的 <text> 元素，Ctrl+S 存成 .svg）`);
+      return;
+    }
+    drawTextPreview();
+    if (s.touched) {
+      blendStroke(s.base.getContext("2d"), s);
+      s.stroke.getContext("2d").clearRect(0, 0, s.w, s.h);
+      s.touched = false;
+      s.committed = true;
+    }
+    const dataUrl = s.base.toDataURL("image/png");
+    const layer = findLayer(s.index);
+    if (layer) layer.src = dataUrl;
+    text.items = [];
+    text.sel = null;
+    drawTextPreview();
+    syncTextInputs();
+    if (standalone) { setSendStatus(`已把 ${count} 段文字（${chars} 字）合成到「${name}」（独立预览不写盘）`); return; }
+    try {
+      const r = await callTool("write_layer_pixels", { index: s.index, dataUrl });
+      setSendStatus(`文字已落笔到「${name}」：${count} 段 ${chars} 字（${r?.painted?.width}×${r?.painted?.height}，笔触栈深 ${r?.painted?.depth ?? "?"}）`);
+    } catch (e) { setSendStatus(`文字落笔失败：${e.message}`); }
+  }
+
+  function enterText() {
+    $("text-bar").hidden = false;
+    syncTextInputs();
+    if (!paint.session) return;   // 没有可落笔的图层时只显示面板，不建空气泡
+    if (!text.items.length) {
+      // 预置一个文字框：打开工具就能直接打字，点画布可换位置（坐标用图层像素空间）
+      const s = paint.session;
+      const w = s.w || canvasSize.w || 480, h = s.h || canvasSize.h || 320;
+      const item = newTextItem(w * 0.1, Math.max(8, h * 0.36), "");
+      text.items.push(item);
+      selectTextItem(item);
+    }
+    drawTextPreview();
+    focusTextInput();
+  }
+
+  // ---- 前景 / 背景色 ----
+  const COLOR_PRESETS = [
+    "#000000", "#404040", "#808080", "#BFBFBF", "#FFFFFF", "#FF4D4F", "#FF9F1C", "#FFD166",
+    "#B7EB8F", "#52C41A", "#13C2C2", "#1677FF", "#2F54EB", "#722ED1", "#EB2F96", "#8B5A2B",
+  ];
+
+  function openColorPop(target) {
+    paint.colorTarget = target === "bg" || target === "shadow" ? target : "fg";
+    const pop = $("color-pop");
+    const anchorId = paint.colorTarget === "fg" ? "fg-color" : paint.colorTarget === "bg" ? "bg-color" : "tb-shadow";
+    const anchor = $(anchorId).getBoundingClientRect();
+    pop.hidden = false;
+    const w = pop.offsetWidth || 198, h = pop.offsetHeight || 190;
+    let left = anchor.right + 10;
+    if (left + w > window.innerWidth - 8) left = Math.max(8, anchor.left - w - 10);
+    const top = Math.min(Math.max(8, window.innerHeight - h - 8), Math.max(8, anchor.top - h / 2));
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
+    $("cp-title").textContent = paint.colorTarget === "fg" ? "前景色 / 文字色" : paint.colorTarget === "bg" ? "背景色 / 描边" : "阴影颜色";
+    const cur = paint.colorTarget === "shadow" ? paint.shadowColor : paint[paint.colorTarget];
+    $("cp-native").value = cur.slice(0, 7);
+    $("cp-hex").value = cur.slice(1);
+  }
+
+  function closeColorPop() { $("color-pop").hidden = true; }
+
+  function swapColors() {
+    const t = paint.fg;
+    paint.fg = paint.bg;
+    paint.bg = t;
+    renderSwatches();
+    if (!$("color-pop").hidden) openColorPop(paint.colorTarget);
+  }
+
+  function resetColors() {
+    paint.fg = "#111111";
+    paint.bg = "#FFFFFF";
+    renderSwatches();
+    if (!$("color-pop").hidden) openColorPop(paint.colorTarget);
+  }
+
+  // ---- 图层管理 ----
+  async function layerAction(kind) {
+    if (standalone) { setSendStatus("独立预览不能改图层结构（新建/复制/删除都需要服务端写 PNG）"); return; }
+    if (kind === "delete") {
+      if (selectedIndex == null) { setSendStatus("先在图层面板里选中要删除的图层"); return; }
+      try {
+        const r = await callTool("delete_layer", { index: selectedIndex });
+        if (r?.structuredContent) { applyState(r.structuredContent); fitView(); }
+        selectedIndex = null;
+        setSendStatus("已删除图层：PNG 归档保留在会话目录，可用 close_bitmap_document 之外的路径手动找回");
+      } catch (e) { setSendStatus(`删除失败：${e.message}`); }
+      return;
+    }
+    const doc = currentDoc();
+    if (!doc) { setSendStatus("先打开一个标签页"); return; }
+    // 新建层默认走矢量（SVG）：内容只在内存里，标签页带 *，Ctrl+S 才落 .svg
+    const args = { documentId: doc.id, mode: "vector" };
+    if (kind === "duplicate") {
+      if (selectedIndex == null) { setSendStatus("先选中要复制的图层"); return; }
+      args.source = "duplicate";
+      args.fromIndex = selectedIndex;
+    }
+    try {
+      const r = await callTool("add_layer", args);
+      if (r?.structuredContent) { applyState(r.structuredContent); fitView(); }
+      const added = r?.structuredContent?.addedLayer;
+      if (added) { selectedIndex = added.index; renderPanel(); }
+      if (added?.converted) setSendStatus(`已新建图层「${added.name}」：标签页已升级为分层图（${added.documentId}）`);
+      else setSendStatus(`${added?.duplicated ? "已复制" : "已新建"}图层「${added?.name}」（index=${added?.index}，${added?.width}×${added?.height}，${added?.format === "svg" ? "矢量 SVG" : "位图"}）`
+        + (added?.draft ? " · 还没落盘，Ctrl+S 存成 .svg" : ""));
+      if (EDIT_TOOLS.includes(tool)) { await preparePaint(); if (tool === "text") enterText(); }
+    } catch (e) { setSendStatus(`新建图层失败：${e.message}`); }
+  }
+
+  // ---- 事件 ----
+  $("doc-tabs").addEventListener("click", (e) => {
+    const closeBtn = e.target.closest("[data-close-doc]");
+    if (closeBtn) { e.stopPropagation(); closeDocumentTab(closeBtn.dataset.closeDoc).catch(() => {}); return; }
+    const btn = e.target.closest("[data-doc-id]");
+    if (btn) selectDocument(btn.dataset.docId).catch(() => {});
+  });
+
+  let layerEditor = null;
+  function editLayerName(row) {
+    const index = Number(row.dataset.index);
+    const layer = findLayer(index);
+    const label = row.querySelector(".layer-name");
+    if (!layer || !label || layerEditor) return;
+    const hash = sessionHash, documentId = activeDocId;
+    const input = document.createElement("input");
+    input.className = "layer-rename";
+    input.setAttribute("aria-label","图层名称");
+    input.maxLength = 80;
+    input.value = layer.name;
+    layerEditor = input;
+    const draggable = row.draggable;
+    row.draggable = false;
+    label.replaceWith(input);
+    async function finish(save) {
+      if (layerEditor !== input) return;
+      layerEditor = null;
+      const name = input.value.trim();
+      input.replaceWith(label);
+      row.draggable = draggable;
+      if (!save || !name || name === layer.name) return;
+      try {
+        if (!standalone) await rpcTool("rename_layer",{sessionHash:hash,documentId,index,name});
+        if (hash !== sessionHash || documentId !== activeDocId) return;
+        const current = findLayer(index);
+        if (current) current.name = name;
+        label.textContent = name;
+        label.title = name + " · 双击重命名";
+        updateTargetLabel();
+        setSendStatus("图层已重命名为「" + name + "」");
+      } catch (err) { setSendStatus("重命名失败：" + err.message); }
+    }
+    input.addEventListener("keydown",e=>{
+      e.stopPropagation();
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Enter" || e.key === "Escape") {
+        e.preventDefault(); finish(e.key === "Enter");
+      }
+    });
+    input.addEventListener("blur",()=>finish(true));
+    input.focus(); input.select();
+  }
+  $("layers").addEventListener("dblclick", e=>{
+    if (e.target.closest("input,button,.layer-controls,.layer-opacity")) return;
+    const row = e.target.closest(".layer-row");
+    if (row) { e.preventDefault(); editLayerName(row); }
+  });
+  $("layers").addEventListener("click", async (e) => {
+    if (e.target.closest(".layer-rename, .layer-opacity")) return;
+    const row = e.target.closest(".layer-row");
+    if (!row) return;
+    const i = Number(row.dataset.index);
+    const action = e.target.closest("[data-action]")?.dataset.action;
+    if (action === "reset-position") {
+      const l = findLayer(i);
+      if (!l || l.locked) return;
+      if (standalone) { pushLocalEdit(); l.offsetX = l.offsetY = 0; renderLayers(); renderPanel(); }
+      else {
+        try { applyState((await callTool("set_layer_offset",{index:i,x:0,y:0})).structuredContent); }
+        catch (err) { setSendStatus(err.message); }
+      }
+      return;
+    }
+    if (action === "visible") {
+      if (flatten) { flatten = false; syncVisibility(); if (i !== selectedIndex && findLayer(i).visible) return; }
+      const next = !findLayer(i).visible;
+      if (standalone) { pushLocalEdit(); findLayer(i).visible = next; renderLayers(); renderPanel(); }
+      else { await callTool("set_layer_visibility", { index: i, visible: next }); await refreshFromCall(); }
+    } else if (action === "locked") {
+      const next = !findLayer(i).locked;
+      if (standalone) { pushLocalEdit(); findLayer(i).locked = next; renderPanel(); }
+      else { await callTool("set_layer_properties", { index: i, locked: next }); await refreshFromCall(); }
+    } else {
+      selectLayer(i);
+    }
+  });
+
+  let opacityWrites=0;
+  $("layers").addEventListener("pointerdown", (e) => {
+    if(e.target.type!=="range")return;
+    ++refreshId; refreshing=false;
+    pushLocalEdit();
+  });
+  $("layers").addEventListener("keydown", (e) => {
+    if (e.target.type === "range" && !e.repeat && ["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) pushLocalEdit();
+  });
+  $("layers").addEventListener("change", async (e) => {
+    if(e.target.type!=="range" || standalone)return;
+    const index=Number(e.target.closest(".layer-row").dataset.index);
+    opacityWrites++;
+    try{
+      await callTool("set_layer_properties",{index,opacity:Number(e.target.value)/100});
+    }catch(err){
+      setSendStatus("透明度保存失败："+err.message);
+      await refreshFromCall();
+    }finally{opacityWrites--;}
+  });
+  $("layers").addEventListener("input", (e) => {
+    if (e.target.type !== "range") return;
+    const row = e.target.closest(".layer-row");
+    if (!row) return;
+    const i = Number(row.dataset.index);
+    const v = Number(e.target.value) / 100;
+    row.querySelector(".layer-opacity span").textContent = `${Math.round(v * 100)}%`;
+    const node = layerNodes.get(i);
+    if (node) node.opacity(v);
+    const l = findLayer(i);
+    if (l) l.opacity = v;
+    for (const item of docLayers()) delete item.report;
+    const status=row.querySelector(".layer-report span");
+    if(status && l && layerShown(l))status.textContent=v===0?"不透明度为 0":"";
+  });
+
+  // ---- 落笔工具：工具条参数 / 前景背景色 / 图层管理 ----
+  renderSwatches();
+  syncPaintInputs();
+  for (const hex of COLOR_PRESETS) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.style.background = hex;
+    btn.dataset.hex = hex;
+    btn.title = hex;
+    btn.setAttribute("aria-label", `使用颜色 ${hex}`);
+    $("cp-swatches").appendChild(btn);
+  }
+  $("fg-color").addEventListener("click", () => openColorPop("fg"));
+  $("bg-color").addEventListener("click", () => openColorPop("bg"));
+  $("swap-colors").addEventListener("click", swapColors);
+  $("reset-colors").addEventListener("click", resetColors);
+  $("cp-close").addEventListener("click", closeColorPop);
+  $("cp-native").addEventListener("input", (e) => setColor(paint.colorTarget, e.target.value));
+  $("cp-hex").addEventListener("input", (e) => {
+    const norm = normalizeHex(e.target.value);
+    if (!norm) return;
+    // 只改色值，不回写输入框——否则用户打到第三个字符就被格式化，没法继续输入。
+    paint[paint.colorTarget] = norm;
+    renderSwatches();
+    $("cp-native").value = norm;
+  });
+  $("cp-swatches").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-hex]");
+    if (btn) setColor(paint.colorTarget, btn.dataset.hex);
+  });
+  document.addEventListener("click", (e) => {
+    if ($("color-pop").hidden) return;
+    if (e.target.closest("#color-pop") || e.target.closest("#fg-color") || e.target.closest("#bg-color") || e.target.closest("#tb-fg") || e.target.closest("#tb-bg") || e.target.closest("#tb-shadow")) return;
+    closeColorPop();
+  });
+
+  $("pb-brush-size").addEventListener("input", (e) => { paint.brush.size = Math.max(1, Math.min(600, Number(e.target.value) || 1));updateRing(); });
+  $("pb-brush-hard").addEventListener("input", (e) => {
+    paint.brush.hardness = Number(e.target.value);
+    $("pb-brush-hard-v").textContent = String(paint.brush.hardness);
+  });
+  $("pb-brush-alpha").addEventListener("input", (e) => {
+    paint.brush.alpha = Number(e.target.value);
+    $("pb-brush-alpha-v").textContent = String(paint.brush.alpha);
+  });
+  $("pb-stroke-w").addEventListener("input", (e) => { paint.shape.width = Math.max(0, Number(e.target.value) || 0); });
+  $("pb-fill-on").addEventListener("click", () => { paint.shape.fill = !paint.shape.fill; syncPaintInputs(); });
+  $("pb-stroke-on").addEventListener("click", () => { paint.shape.stroke = !paint.shape.stroke; syncPaintInputs(); });
+  for (const btn of document.querySelectorAll("[data-shape]")) {
+    btn.addEventListener("click", () => { paint.shape.kind = btn.dataset.shape; syncPaintInputs(); });
+  }
+  for (const btn of document.querySelectorAll("[data-grad]")) {
+    btn.addEventListener("click", () => { paint.gradient.kind = btn.dataset.grad; syncPaintInputs(); });
+  }
+  $("pb-tol").addEventListener("input", (e) => {
+    paint.fill.tol = Number(e.target.value);
+    $("pb-tol-v").textContent = String(paint.fill.tol);
+  });
+  $("pb-contiguous").addEventListener("change", (e) => { paint.fill.contiguous = e.target.checked; });
+  $("pb-grad-alpha").addEventListener("change", (e) => { paint.gradient.toAlpha = e.target.checked; });
+  $("pb-grad-atop").addEventListener("change", (e) => { paint.gradient.atop = e.target.checked; });
+  $("pb-bool").addEventListener("change", (e) => {
+    paint.boolOp = e.target.value;
+    if ($("tb-bool")) $("tb-bool").value = paint.boolOp;
+  });
+  $("pb-undo").addEventListener("click", () => undoAction().catch(() => {}));
+  $("pb-raster").addEventListener("click", () => rasterizeCurrentLayer().catch(() => {}));
+
+  /** 矢量层 → 位图：之后填充 / 布尔运算 / 裁剪都能用（原 .svg 保留）。 */
+  async function rasterizeCurrentLayer(index=paint.session?.index??selectedIndex) {
+    const s=findLayer(index);
+    if(!s||s.locked){setSendStatus("请先选中未锁定的 SVG 图层");return;}
+    if (s.format!=="svg") { setSendStatus("这个图层已经是位图了"); return; }
+    if (standalone) { setSendStatus("独立预览不写盘，没法栅格化"); return; }
+    // 先把手上没落笔的文字写进 SVG，否则转位图会把它们丢掉
+    if (text.items.length) await bakeTexts({ reason: "rasterize" });
+    try {
+      const r=await callTool("rasterize_layer", { index: s.index });
+      teardownPaint();
+      clearVectorSelection(true);
+      applyState(r.structuredContent);
+      if (EDIT_TOOLS.includes(tool)) { await preparePaint(); if (tool === "text") enterText(); }
+      setSendStatus("已栅格化「"+s.name+"」，PNG 和 SVG 已留存："+r.structuredContent.rasterized.originalPath);
+    } catch (e) { setSendStatus(`转位图失败：${e.message}`); }
+  }
+
+  // ---- 文字工具：字体库下拉 + 属性面板 + 落笔 ----
+  (function initFontPicker() {
+    const sel = $("tb-font");
+    const sys = document.createElement("optgroup");
+    sys.label = "系统字体（免联网）";
+    const web = document.createElement("optgroup");
+    web.label = "开源字体 · SIL OFL 1.1（可商用，首次需联网）";
+    for (const f of FONT_LIBRARY) {
+      const opt = document.createElement("option");
+      opt.value = f.id;
+      opt.textContent = f.kind === "web" ? `${f.label} · ${f.license}` : f.label;
+      opt.style.fontFamily = f.family;
+      (f.kind === "web" ? web : sys).appendChild(opt);
+    }
+    sel.append(sys, web);
+    sel.value = paint.text.fontId;
+  })();
+
+  const textNum = (id, key, min, max, fallback) => {
+    $(id).addEventListener("input", (e) => {
+      const raw = Number(e.target.value);
+      if (e.target.value === "") return;              // 清空输入框时不夹断
+      const v = Number.isFinite(raw) ? Math.max(min, Math.min(max, raw)) : fallback;
+      setTextProp(key, v);
+    });
+    // number 输入框会留下 "12-3" 这种中间态，离开时按真实值纠正回来
+    $(id).addEventListener("blur", () => {
+      const v = Number($(id).value);
+      if (!Number.isFinite(v)) syncTextInputs();
+    });
+  };
+  textNum("tb-size", "size", 4, 800, 64);
+  textNum("tb-letter", "letter", -100, 300, 0);
+  textNum("tb-line", "lineHeight", 0.6, 3, 1.35);
+  textNum("tb-stroke-w", "strokeWidth", 0, 80, 0);
+  textNum("tb-rotate", "rotate", -180, 180, 0);
+
+  $("tb-text").addEventListener("input", (e) => {
+    const props = activeTextProps();
+    props.text = e.target.value;
+    paint.text.text = e.target.value;
+    scheduleFontLoad(props);
+    drawTextPreview();
+  });
+  $("tb-text").addEventListener("keydown", (e) => {
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setTool(null); return; }
+    if (!(e.ctrlKey || e.metaKey)) return;
+    if (folderDialog.open || projects.open || $("studio").open) return;
+    const key = e.key.toLowerCase();
+    if (key === "enter") { e.preventDefault(); e.stopPropagation(); bakeTexts().catch(() => {}); return; }
+    if (key === "b") { e.preventDefault(); setTextProp("weight", Number(activeTextProps().weight) >= 600 ? 400 : 700); }
+    else if (key === "i") { e.preventDefault(); setTextProp("italic", !activeTextProps().italic); }
+    else if (key === "u") { e.preventDefault(); setTextProp("underline", !activeTextProps().underline); }
+  });
+  $("tb-font").addEventListener("change", (e) => setTextProp("fontId", e.target.value));
+  $("tb-weight").addEventListener("change", (e) => setTextProp("weight", Number(e.target.value)));
+  $("tb-bold").addEventListener("click", () => setTextProp("weight", Number(activeTextProps().weight) >= 600 ? 400 : 700));
+  $("tb-italic").addEventListener("click", () => setTextProp("italic", !activeTextProps().italic));
+  $("tb-underline").addEventListener("click", () => setTextProp("underline", !activeTextProps().underline));
+  $("tb-strike").addEventListener("click", () => setTextProp("strike", !activeTextProps().strike));
+  for (const b of document.querySelectorAll("[data-align]")) {
+    b.addEventListener("click", () => setTextProp("align", b.dataset.align));
+  }
+  $("tb-opacity").addEventListener("input", (e) => {
+    paint.text.opacity = Number(e.target.value);
+    const item = text.items.find((i) => i.id === text.sel);
+    if (item) item.props.opacity = paint.text.opacity;
+    $("tb-opacity-v").textContent = String(paint.text.opacity);
+    drawTextPreview();
+  });
+  $("tb-shadow-on").addEventListener("change", (e) => setTextShadow({ on: e.target.checked }));
+  for (const [id, key] of [["tb-shadow-blur", "blur"], ["tb-shadow-dx", "dx"], ["tb-shadow-dy", "dy"]]) {
+    $(id).addEventListener("input", (e) => {
+      if (e.target.value === "") return;
+      setTextShadow({ [key]: Math.max(-80, Math.min(80, Number(e.target.value) || 0)) });
+    });
+  }
+  $("tb-bool").addEventListener("change", (e) => {
+    paint.boolOp = e.target.value;
+    if ($("pb-bool")) $("pb-bool").value = paint.boolOp;
+    drawTextPreview();
+  });
+  $("tb-fg").addEventListener("click", () => openColorPop("fg"));
+  $("tb-bg").addEventListener("click", () => openColorPop("bg"));
+  $("tb-shadow").addEventListener("click", () => openColorPop("shadow"));
+  $("tb-new").addEventListener("click", () => {
+    const s = paint.session;
+    const x = s ? s.w * 0.12 + (text.items.length % 5) * 16 : 40;
+    const y = s ? s.h * 0.2 + (text.items.length % 5) * 24 : 40;
+    newTextAt(Math.round(x), Math.round(y));
+  });
+  $("tb-del").addEventListener("click", deleteTextItem);
+  $("tb-undo").addEventListener("click", () => undoAction().catch(() => {}));
+  $("tb-apply").addEventListener("click", () => { bakeTexts().catch(() => {}); });
+
+  $("layer-raster").onclick=()=>studioRun(()=>studioStart(()=>rasterizeCurrentLayer(selectedIndex)));
+  $("layer-import").onclick=()=>$("layer-import-files").click();
+  $("layer-import-files").onchange=e=>{
+    const files=Array.from(e.target.files||[]);
+    e.target.value="";
+    if(!files.length)return;
+    studioRun(()=>studioStart(async()=>{
+      const hash=sessionHash;
+      let doc=activeDocId,done=0;
+      if(tool)setTool(null);
+      for(const f of files){
+        const dataUrl=await readFileAsDataUrl(f);
+        if(hash!==sessionHash||doc!==activeDocId)throw Error("项目或标签页已切换，已停止导入");
+        const r=await callTool("add_layer",{source:"image",documentId:doc,name:f.name.replace(/\.[^.]+$/,""),dataUrl});
+        const next=r.structuredContent;
+        doc=next.addedLayer.documentId;
+        flatten=false;
+        applyState(next);
+        done++;
+      }
+      setSendStatus("已在当前标签页添加 "+done+" 个图片图层");
+    }));
+  };
+  $("layer-add").addEventListener("click", () => layerAction("add").catch(() => {}));
+  $("layer-dup").addEventListener("click", () => layerAction("duplicate").catch(() => {}));
+  $("layer-del").addEventListener("click", () => layerAction("delete").catch(() => {}));
+
+  $("session-select").addEventListener("change", async (e) => {
+    const hash = e.target.value;
+    if (!hash || hash === state?.sessionHash) return;
+    const r = await callTool("select_bitmap_session", { sessionHash: hash });
+    if (r?.structuredContent) applyState(r.structuredContent);
+    fitView();
+  });
+
+  // ---- 裁剪工具：画布上的可拖拽裁剪框（8 个控制点）+ 预设比例/尺寸，Enter 应用 ----
+  function cropHandleSize() { return 9 / (stage?.scaleX() || 1); }
+
+  /** 把裁剪框收进画布内并满足比例约束；返回画布像素矩形（保留小数，应用时再取整）。 */
+  function fitCropRect(rect, ratio = cropRatio) {
+    const W = Math.max(1, canvasSize.w), H = Math.max(1, canvasSize.h);
+    let w = Number(rect?.w) || 0, h = Number(rect?.h) || 0;
+    if (ratio) {
+      if (w / ratio > h) w = h * ratio; else h = w / ratio;
+      if (w > W) { w = W; h = w / ratio; }
+      if (h > H) { h = H; w = h * ratio; }
+    }
+    w = Math.min(Math.max(CROP_MIN, w), W);
+    h = Math.min(Math.max(CROP_MIN, h), H);
+    if (ratio && w / ratio > h) w = h * ratio;
+    else if (ratio) h = w / ratio;
+    const x = Math.min(Math.max(0, Number(rect?.x) || 0), Math.max(0, W - w));
+    const y = Math.min(Math.max(0, Number(rect?.y) || 0), Math.max(0, H - h));
+    return { x, y, w, h };
+  }
+
+  function syncRatioButtons() {
+    for (const b of document.querySelectorAll(".cb-opt")) {
+      const v = b.dataset.ratio === "free" ? null : Number(b.dataset.ratio);
+      b.setAttribute("aria-pressed", String(v === cropRatio));
+    }
+  }
+
+  function updateCropBar() {
+    if (!cropRect) return;
+    const el = $("crop-dim");
+    if (el) el.textContent = `${Math.round(cropRect.w)} × ${Math.round(cropRect.h)}`;
+  }
+
+  /** 以某个锚点（对边/对角）为基准，按指针位置算出新矩形；比例锁定时另一条边跟随。 */
+  function resizeCrop(orig, dir, px, py) {
+    let left = orig.x, top = orig.y, right = orig.x + orig.w, bottom = orig.y + orig.h;
+    if (dir.includes("w")) left = px;
+    if (dir.includes("e")) right = px;
+    if (dir.includes("n")) top = py;
+    if (dir.includes("s")) bottom = py;
+    let x = Math.min(left, right), y = Math.min(top, bottom);
+    let w = Math.max(CROP_MIN, Math.abs(right - left));
+    let h = Math.max(CROP_MIN, Math.abs(bottom - top));
+    if (cropRatio) {
+      if (dir === "n" || dir === "s") { w = h * cropRatio; x = orig.x + orig.w / 2 - w / 2; }
+      else if (dir === "e" || dir === "w") { h = w / cropRatio; y = orig.y + orig.h / 2 - h / 2; }
+      else {
+        if (w / cropRatio > h) w = h * cropRatio; else h = w / cropRatio;
+        if (dir.includes("w")) x = Math.max(left, right) - w;
+        if (dir.includes("n")) y = Math.max(top, bottom) - h;
+      }
+    }
+    return fitCropRect({ x, y, w, h });
+  }
+
+  /** 重绘裁剪框：框外压暗、三分线、白边、8 个控制点、尺寸标签。 */
+  function drawCrop() {
+    if (!uiLayer || !stage || stage.isDestroyed?.()) return;
+    if (!cropGroup) { cropGroup = new Konva.Group({ name: "crop-group" }); uiLayer.add(cropGroup); }
+    cropGroup.destroyChildren();
+    if (!cropMode || !cropRect || !stage) { cropGroup.listening(false); uiLayer.batchDraw(); return; }
+    cropGroup.listening(true);
+    const s = stage.scaleX() || 1;
+    const W = canvasSize.w, H = canvasSize.h;
+    const { x, y, w, h } = cropRect;
+    const masks = [
+      { x: 0, y: 0, width: W, height: y },
+      { x: 0, y: y + h, width: W, height: Math.max(0, H - y - h) },
+      { x: 0, y, width: x, height: h },
+      { x: x + w, y, width: Math.max(0, W - x - w), height: h },
+    ];
+    for (const m of masks) {
+      if (m.width <= 0 || m.height <= 0) continue;
+      cropGroup.add(new Konva.Rect({ ...m, fill: "#000000b8", listening: false }));
+    }
+    // 框内透明区：按住拖动整个裁剪框
+    cropGroup.add(new Konva.Rect({ x, y, width: w, height: h, fill: "#ffffff01", name: "crop-body" }));
+    for (let i = 1; i <= 2; i++) {
+      cropGroup.add(new Konva.Line({ points: [x + (w * i) / 3, y, x + (w * i) / 3, y + h], stroke: "#ffffff55", strokeWidth: 1 / s, listening: false }));
+      cropGroup.add(new Konva.Line({ points: [x, y + (h * i) / 3, x + w, y + (h * i) / 3], stroke: "#ffffff55", strokeWidth: 1 / s, listening: false }));
+    }
+    cropGroup.add(new Konva.Rect({ x, y, width: w, height: h, stroke: "#ffffff", strokeWidth: 1.5 / s, listening: false }));
+    const hs = cropHandleSize();
+    const anchors = {
+      nw: [x, y], n: [x + w / 2, y], ne: [x + w, y], e: [x + w, y + h / 2],
+      se: [x + w, y + h], s: [x + w / 2, y + h], sw: [x, y + h], w: [x, y + h / 2],
+    };
+    for (const dir of CROP_HANDLES) {
+      const [cx, cy] = anchors[dir];
+      const hd = new Konva.Rect({
+        x: cx - hs / 2, y: cy - hs / 2, width: hs, height: hs,
+        fill: "#ffffff", stroke: "#171717", strokeWidth: 1 / s, name: `crop-handle-${dir}`,
+      });
+      cropGroup.add(hd);
+    }
+    const label = new Konva.Label({ x: x + w / 2, y: y - 20 / s, listening: false });
+    label.add(new Konva.Tag({ fill: "#111111dd", pointerDirection: "down", pointerWidth: 7 / s, pointerHeight: 5 / s }));
+    label.add(new Konva.Text({ text: `${Math.round(w)} × ${Math.round(h)}`, fontSize: 11 / s, fontFamily: "ui-monospace,Menlo,Consolas,monospace", fill: "#e8ecff", padding: 5 / s }));
+    label.offsetX(label.width() / 2);
+    if (y - 20 / s < 0) { label.y(y + 4 / s); }
+    cropGroup.add(label);
+    uiLayer.batchDraw();
+  }
+
+  function enterCrop(prefill) {
+    const W = canvasSize.w, H = canvasSize.h;
+    cropMode = true;
+    cropRatio = null;
+    cropRect = fitCropRect(prefill || { x: 0, y: 0, w: W, h: H }, null);
+    $("crop-bar").hidden = false;
+    $("crop-size").value = "";
+    syncRatioButtons();
+    if (stage) stage.container().style.cursor = "crosshair";
+    drawCrop(); updateCropBar();
+  }
+
+  function exitCrop() {
+    cropMode = false; cropRect = null; cropDrag = null;
+    $("crop-bar").hidden = true;
+    if (stage) stage.container().style.cursor = "";
+    drawCrop();
+  }
+
+  /** 用几何判断指针落在裁剪框的哪个部位（Konva 命中图对动态叠加层不可靠）。
+   *  返回 nw/n/ne/e/se/s/sw/w（控制点）、move（框内）、new（框外）。 */
+  function hitCropDir(local) {
+    if (!cropRect || !stage) return "new";
+    const tol = 8 / (stage.scaleX() || 1);
+    const { x, y, w, h } = cropRect;
+    const [px, py] = local;
+    const nearL = Math.abs(px - x) <= tol, nearR = Math.abs(px - (x + w)) <= tol;
+    const nearT = Math.abs(py - y) <= tol, nearB = Math.abs(py - (y + h)) <= tol;
+    const spanX = px >= x - tol && px <= x + w + tol;
+    const spanY = py >= y - tol && py <= y + h + tol;
+    if (nearL && nearT) return "nw";
+    if (nearR && nearT) return "ne";
+    if (nearR && nearB) return "se";
+    if (nearL && nearB) return "sw";
+    if (nearT && spanX) return "n";
+    if (nearB && spanX) return "s";
+    if (nearL && spanY) return "w";
+    if (nearR && spanY) return "e";
+    if (px > x && px < x + w && py > y && py < y + h) return "move";
+    return "new";
+  }
+
+  function onCropDown(e, local) {
+    const dir = hitCropDir(local);
+    cropDrag = { dir, start: local, orig: { ...cropRect }, prev: { ...cropRect } };
+    if (e) e.cancelBubble = true;
+  }
+
+  function updateCropDrag(local) {
+    if (!cropRect) return;
+    const { dir, start, orig } = cropDrag;
+    const [px, py] = local;
+    if (dir === "move") {
+      cropRect = fitCropRect({ x: orig.x + (px - start[0]), y: orig.y + (py - start[1]), w: orig.w, h: orig.h });
+    } else if (dir === "new") {
+      cropRect = fitCropRect({ x: Math.min(start[0], px), y: Math.min(start[1], py), w: Math.abs(px - start[0]), h: Math.abs(py - start[1]) });
+    } else {
+      cropRect = resizeCrop(orig, dir, px, py);
+    }
+    drawCrop(); updateCropBar();
+  }
+
+  function applyCropRatio(ratio) {
+    cropRatio = ratio || null;
+    syncRatioButtons();
+    if (!cropRect) return;
+    const cx = cropRect.x + cropRect.w / 2, cy = cropRect.y + cropRect.h / 2;
+    // 以当前宽度为基准套用比例，再整体收进画布
+    const w = cropRatio ? Math.min(cropRect.w, cropRect.h * cropRatio) : cropRect.w;
+    const h = cropRatio ? w / cropRatio : cropRect.h;
+    cropRect = fitCropRect({ x: cx - w / 2, y: cy - h / 2, w, h });
+    drawCrop(); updateCropBar();
+  }
+
+  function applyCropSizePreset(value) {
+    const W = canvasSize.w, H = canvasSize.h;
+    if (!value) {
+      cropRatio = null; syncRatioButtons();
+      cropRect = fitCropRect({ x: 0, y: 0, w: W, h: H }, null);
+      drawCrop(); updateCropBar(); return;
+    }
+    const [pw, ph] = value.split("x").map(Number);
+    if (!pw || !ph) return;
+    cropRatio = pw / ph;
+    syncRatioButtons();
+    // 目标尺寸超过画布时等比缩小，保证裁剪框始终在画布内
+    const k = Math.min(1, W / pw, H / ph);
+    const w = pw * k, h = ph * k;
+    cropRect = fitCropRect({ x: (W - w) / 2, y: (H - h) / 2, w, h });
+    drawCrop(); updateCropBar();
+  }
+
+  async function applyCrop() {
+    const doc = currentDoc();
+    if (!doc || !cropRect) { setSendStatus("没有可裁剪的画布"); return; }
+    const W = Math.round(canvasSize.w), H = Math.round(canvasSize.h);
+    const x = Math.round(cropRect.x), y = Math.round(cropRect.y);
+    const width = Math.max(1, Math.round(cropRect.w)), height = Math.max(1, Math.round(cropRect.h));
+    if (width >= W && height >= H) { setSendStatus("裁剪框覆盖整块画布，没有可裁掉的部分"); return; }
+    if (standalone) {
+      // 独立预览没有写盘能力：只做视图级裁剪，方便确认框选效果
+      pushLocalEdit();
+      doc.width = width; doc.height = height;
+      for (const idx of doc.layerIndexes) {
+        const l = findLayer(idx);
+        if (l) { l.offsetX = (l.offsetX || 0) - x; l.offsetY = (l.offsetY || 0) - y; }
+      }
+      setTool(null);
+      renderLayers(); fitView(); renderCanvasInfo();
+      setSendStatus(`独立预览：画布已裁到 ${width}×${height}（仅视图，未写盘）`);
+      return;
+    }
+    setTool(null);
+    setSendStatus("正在裁剪…");
+    try {
+      const r = await callTool("crop_canvas", { documentId: doc.id, x, y, width, height });
+      if (r?.structuredContent) applyState(r.structuredContent);
+      fitView();
+      setSendStatus(`画布与 ${r?.crop?.cropped ?? "?"} 个图层已裁剪到 ${width}×${height}（原图已写盘，可用撤销恢复视图）`);
+    } catch (e) { setSendStatus(`裁剪失败：${e.message}`); }
+  }
+
+  // ---- 画布工具：调整画布（画布信息卡片）、合并为单图 ----
+
+  // 通用确认框：压平这类不可撤回的操作，先让用户看清后果再动手。
+  let confirmResolve = null;
+  function openConfirm({ title, text, warn, confirmText = "确定", danger = false }) {
+    $("confirm-title").textContent = title || "确认";
+    $("confirm-text").textContent = text || "";
+    const warnEl = $("confirm-warn");
+    warnEl.textContent = warn || "";
+    warnEl.hidden = !warn;
+    const okBtn = $("confirm-ok");
+    okBtn.textContent = confirmText;
+    okBtn.classList.toggle("danger", !!danger);
+    okBtn.classList.toggle("primary", !danger);
+    $("confirm-mask").hidden = false;
+    okBtn.focus?.();
+    return new Promise((resolve) => { confirmResolve = resolve; });
+  }
+  function closeConfirm(result) {
+    if ($("confirm-mask").hidden) return;
+    $("confirm-mask").hidden = true;
+    const resolve = confirmResolve;
+    confirmResolve = null;
+    if (resolve) resolve(result);
+  }
+  $("confirm-cancel").addEventListener("click", () => closeConfirm(false));
+  $("confirm-ok").addEventListener("click", () => closeConfirm(true));
+  $("confirm-mask").addEventListener("click", (e) => { if (e.target === $("confirm-mask")) closeConfirm(false); });
+  window.addEventListener("keydown", (e) => {
+    if (folderDialog.open || projects.open || $("studio").open) return;
+    if ($("confirm-mask").hidden) return;
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeConfirm(false); }
+    else if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); closeConfirm(true); }
+  }, true);
+
+  /** 只有当前标签页 ≥2 个图层时才能压平：1 层没有可合并的内容。 */
+  function updateMergeButton() {
+    const btn = $("merge-layers");
+    if (!btn) return;
+    const doc = currentDoc();
+    const n = doc?.layerIndexes?.length || 0;
+    const visible = (state?.layers || []).filter((l) => doc?.layerIndexes?.includes(l.index) && l.visible !== false).length;
+    btn.disabled = n < 2;
+    btn.title = n < 2 ? "当前标签页只有 1 个图层，没有可合并的内容（单层转位图用图层面板的「转为位图」）"
+      : `把「${doc?.name || "当前标签页"}」的 ${visible} 个可见图层压平成一张 PNG：可在历史版本中恢复合并前的图层`
+        + (standalone ? "（独立预览只在视图里压平，不写盘）" : "");
+  }
+
+  async function mergeVisibleLayers() {
+    const doc = currentDoc();
+    if (!doc) { setSendStatus("没有可合并的图层"); return; }
+    const layers = (state?.layers || []).filter((l) => doc.layerIndexes.includes(l.index));
+    if (layers.length < 2) {
+      setSendStatus("这个标签页只有 1 个图层，没有可合并的内容");
+      return;
+    }
+    const visibles = layers.filter((l) => l.visible !== false);
+    const hidden = layers.length - visibles.length;
+    if (!visibles.length) { setSendStatus("没有可见图层可合并：先把要合并的图层打开可见"); return; }
+    const unsaved = layers.some((l) => l.draft);
+    const ok = await openConfirm({
+      title: "合并为单图（原地压平）",
+      text: `「${doc.name}」的 ${visibles.length} 个可见图层会按叠加顺序、透明度和画布内位置合成一张 PNG，然后替换掉整叠图层。`
+        + (hidden ? `\n另有 ${hidden} 个隐藏图层不会参与合并，会一起被丢弃（PNG / SVG 文件仍保留在会话目录）。` : "")
+        + (unsaved ? `\n这个标签页还有未保存的矢量草稿，压平后它们会随图层一起消失。` : "")
+        + "\n合并出的单图可以作为下一次生图的参考图。",
+      warn: standalone ? "独立预览压平后无法撤销。" : "原图层将归档。可撤销合并或从历史版本恢复。",
+      confirmText: "合并并压平",
+      danger: true,
+    });
+    if (!ok) return;
+    if (standalone) { await flattenLocally(doc); return; }
+    setSendStatus("正在压平可见图层…");
+    try {
+      const r = await callTool("merge_layers_to_single", { documentId: doc.id, name: `${doc.name}-合并` });
+      if (r?.structuredContent) { applyState(r.structuredContent); fitView(); }
+      clearSelection();
+      clearVectorSelection(true);
+      const m = r?.merged || {};
+      setSendStatus(`已压平 ${m.mergedFrom ?? "?"} 层为单图（${m.width || "?"}×${m.height || "?"}）· 原图层已归档，可撤销`);
+    } catch (e) { setSendStatus(`合并失败：${e.message}`); }
+  }
+
+  /**
+   * 独立预览（没有宿主服务器）的压平：在本地 canvas 上按叠加顺序 / 透明度 / 位置合成，
+   * 然后只在视图里把这一页换成单图层——语义与真实压平一致，只是不写盘。
+   */
+  async function flattenLocally(doc) {
+    const W = doc.width || canvasSize.w, H = doc.height || canvasSize.h;
+    const cv = document.createElement("canvas");
+    cv.width = Math.max(1, Math.round(W));
+    cv.height = Math.max(1, Math.round(H));
+    const ctx = cv.getContext("2d");
+    let merged = 0;
+    for (const index of doc.layerIndexes) {
+      const l = (state?.layers || []).find((x) => x.index === index);
+      if (!l || l.visible === false) continue;
+      let img = null;
+      try {
+        img = l.format === "svg" ? vectorCanvasFor(l) : (l.src ? await loadImage(l.src) : null);
+      } catch { img = null; }
+      if (!img) continue;
+      const w = l.width || img.width, h = l.height || img.height;
+      ctx.save();
+      ctx.globalAlpha = typeof l.opacity === "number" ? l.opacity : 1;
+      ctx.translate((l.offsetX || 0) + w / 2, (l.offsetY || 0) + h / 2);
+      if (l.rotation) ctx.rotate((l.rotation * Math.PI) / 180);
+      ctx.scale(l.scaleX || 1, l.scaleY || 1);
+      ctx.drawImage(img, -w / 2, -h / 2, w, h);
+      ctx.restore();
+      merged += 1;
+    }
+    if (!merged) { setSendStatus("没有可见图层可合并"); return; }
+    const newIndex = Math.max(-1, ...(state?.layers || []).map((l) => l.index)) + 1;
+    const mergedLayer = {
+      index: newIndex, name: `${doc.name}-合并`, fileName: `${doc.name}-合并.png`,
+      format: "png", draft: false, src: cv.toDataURL("image/png"), width: cv.width, height: cv.height,
+      tool: "merged", prompt: null, mime: "image/png", size: 0, createdAt: new Date().toISOString(),
+      groupId: null, groupKind: "single", groupIndex: 0,
+      visible: true, locked: false, opacity: 1, offsetX: 0, offsetY: 0,
+      rotation: 0, scaleX: 1, scaleY: 1, blend: "normal", adjustments: null,
+    };
+    state.layers = [...(state.layers || []), mergedLayer];
+    state.documents = (state.documents || []).map((d) => (d.id === doc.id
+      ? { ...d, kind: "single", groupKind: "single", groupId: null, layerCount: 1, layerIndexes: [newIndex], width: cv.width, height: cv.height, unsaved: false }
+      : d));
+    state.activeDocumentId = doc.id;
+    // 不可撤回：本地撤销栈一起清掉，与真实压平保持一致的语义。
+    localHistory.past.length = 0;
+    localHistory.future = [];
+    selectedIndex = null;
+    selection = null;
+    applyState(state);
+    fitView();
+    clearSelection();
+    clearVectorSelection(true);
+    setSendStatus(`已压平 ${merged} 层为单图（${cv.width}×${cv.height}）· 独立预览只在视图里压平，未写盘`);
+  }
+
+  /** @deprecated 保留旧入口名，裁剪已改为画布上的可拖拽裁剪框 */
+  function requestCrop() { setTool("crop"); }
+
+  $("resize-canvas").addEventListener("click", focusCanvasSize);
+  $("crop-tool").addEventListener("click", requestCrop);
+  $("merge-layers").addEventListener("click", () => mergeVisibleLayers().catch(() => {}));
+  // 裁剪条：预设比例 / 预设尺寸 / 应用 / 取消
+  for (const b of document.querySelectorAll(".cb-opt")) {
+    b.addEventListener("click", () => {
+      const free = b.dataset.ratio === "free";
+      applyCropRatio(free ? null : Number(b.dataset.ratio));
+      $("crop-size").value = "";
+    });
+  }
+  $("crop-size").addEventListener("change", (e) => applyCropSizePreset(e.target.value));
+  $("crop-apply").addEventListener("click", () => applyCrop().catch((e) => setSendStatus(`裁剪失败：${e.message}`)));
+  $("crop-cancel").addEventListener("click", () => setTool(null));
+  $("crop-bar").addEventListener("pointerdown", (e) => e.stopPropagation());
+
+  // 画布信息卡片
+  $("canvas-heading").addEventListener("click", () => {
+    const box = $("canvas-info");
+    const collapsed = box.classList.toggle("collapsed");
+    $("canvas-heading").setAttribute("aria-expanded", String(!collapsed));
+  });
+  $("canvas-heading").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $("canvas-heading").click(); }
+  });
+  for (const id of ["ci-w", "ci-h"]) {
+    $(id).addEventListener("input", updateCanvasApplyState);
+    $(id).addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); applyCanvasSize().catch(() => {}); }
+    });
+  }
+  $("apply-canvas").addEventListener("click", () => applyCanvasSize().catch(() => {}));
+
+  // 导出模态框
+  $("export-images").addEventListener("click", openExportDialog);
+  $("save-docs").addEventListener("click", () => saveDocuments().catch(() => {}));
+  $("export-close").addEventListener("click", closeExportDialog);
+  $("export-cancel").addEventListener("click", closeExportDialog);
+  $("export-confirm").addEventListener("click", () => runExport().catch((e) => setSendStatus(`导出失败：${e.message}`)));
+  $("export-mask").addEventListener("click", (e) => { if (e.target === $("export-mask")) closeExportDialog(); });
+  for (const id of ["export-scale", "export-bg", "export-bg-color"]) {
+    $(id).addEventListener("change", updateExportForm);
+  }
+  $("export-format").addEventListener("change", onExportFormatChange);
+  $("export-name").addEventListener("input", () => { exportNameAuto = false; });
+  $("export-quality").addEventListener("input", updateExportForm);
+  for (const r of document.querySelectorAll('input[name="export-loc"]')) {
+    r.addEventListener("change", () => {
+      const picker = document.querySelector('input[name="export-loc"]:checked')?.value === "picker";
+      $("export-loc-hint").textContent = picker
+        ? (typeof window.showSaveFilePicker === "function"
+          ? "点击「导出」会弹出系统保存对话框，可选择任意文件夹与文件名。"
+          : "当前环境不支持选择保存位置，导出时会回退到浏览器下载目录。")
+        : "文件会保存到浏览器默认下载目录，路径可在浏览器设置里修改。";
+    });
+  }
+  // 模态框内的 Esc 必须在输入框聚焦时也生效，用捕获阶段优先处理。
+  window.addEventListener("keydown", (e) => {
+    if (folderDialog.open || projects.open || $("studio").open) return;
+    if (e.key !== "Escape" || $("export-mask").hidden) return;
+    e.preventDefault(); e.stopPropagation();
+    closeExportDialog();
+  }, true);
+
+  $("undo-edit").addEventListener("click", () => undoAction().catch(() => {}));
+  $("redo-edit").addEventListener("click", () => redoAction().catch(() => {}));
+  $("import-images").addEventListener("click", () => { openImportPicker().catch(() => {}); });
+  $("import-menu-btn").addEventListener("click", (e) => { e.stopPropagation(); toggleImportMenu(); });
+  $("import-menu").addEventListener("click", (e) => {
+    const item = e.target.closest("[data-import]");
+    if (!item) return;
+    if (item.dataset.import === "downloads") importFromDownloads().catch(() => {});
+    else openImportPicker().catch(() => {});
+  });
+  document.addEventListener("click", (e) => {
+    if (!$("import-menu").hidden && !e.target.closest(".import-wrap")) setImportMenu(false);
+  });
+  $("file-input").addEventListener("change", (e) => { importFiles(e.target.files).catch(() => {}); e.target.value = ""; });
+  $("export-images").addEventListener("click", openExportDialog);
+  $("refresh").addEventListener("click", () => refresh().catch(() => {}));
+  $("fit").addEventListener("click", fitView);
+  $("actual").addEventListener("click", () => { if (stage) { stage.scale({ x: 1, y: 1 }); updateZoom(); saveView(); } });
+  $("zoom-in").addEventListener("click", () => zoomAt(1.2));
+  $("zoom-out").addEventListener("click", () => zoomAt(1 / 1.2));
+  $("zoom-level").addEventListener("click", () => { if (stage) { stage.scale({ x: 1, y: 1 }); updateZoom(); saveView(); } });
+  $("checker-toggle").addEventListener("click", (e) => {
+    checker = !checker;
+    if (canvasSurface) {
+      canvasSurface.setAttrs(checker
+        ? { fill: undefined, fillPatternImage: checkerPattern }
+        : { fill: "#ffffff", fillPatternImage: null });
+      surfaceLayer.batchDraw();
+    }
+    $("workspace").classList.toggle("checker", checker);
+    e.currentTarget.setAttribute("aria-pressed", String(checker));
+    renderCanvasInfo();
+  });
+  $("inspect-layers").addEventListener("click",inspectLayers);
+  $("flatten-toggle").addEventListener("click", () => {
+    if (!flatten && selectedIndex == null) {
+      const top = docLayers().reverse().find(l => l.visible);
+      if (!top) return setSendStatus("请先显示一个图层");
+      selectLayer(top.index);
+    }
+    if (!flatten && !findLayer(selectedIndex)?.visible) return setSendStatus("选中层已隐藏，请先点眼睛显示");
+    flatten = !flatten;
+    syncVisibility();
+  });
+  $("clear-selection").addEventListener("click", clearSelection);
+  $("up-tool").addEventListener("click", () => moveSelected("up").catch(() => {}));
+  $("down-tool").addEventListener("click", () => moveSelected("down").catch(() => {}));
+  $("select-tool").addEventListener("click", () => setTool(null));
+  $("pan-tool").addEventListener("click", () => setTool("pan"));
+  for (const btn of document.querySelectorAll(".tool[data-tool]")) btn.addEventListener("click", () => setTool(btn.dataset.tool));
+
+  $("send").addEventListener("click", sendEdit);
+  let composing = false;
+  $("prompt").addEventListener("compositionstart", () => { composing = true; });
+  $("prompt").addEventListener("compositionend", () => { composing = false; });
+  $("prompt").addEventListener("keydown", (e) => {
+    if (composing || e.key !== "Enter") return;
+    if (e.shiftKey || e.isComposing) return; // Shift+Enter 换行
+    e.preventDefault(); e.stopPropagation();
+    sendEdit();
+  });
+  window.addEventListener("keydown", (e) => {
+    if (folderDialog.open || projects.open || $("studio").open) return;
+    if (e.target === $("prompt") || e.target?.tagName === "TEXTAREA" || e.target?.tagName === "INPUT" || e.target?.tagName === "SELECT") return;
+    const key = e.key.toLowerCase();
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod) {
+      if (key === "z") {
+        e.preventDefault();
+        if (e.shiftKey) redoAction().catch(() => {});
+        else undoAction().catch(() => {});
+        return;
+      }
+      if (key === "y") { e.preventDefault(); redoAction().catch(() => {}); return; }
+      if (key === "o") { e.preventDefault(); openImportPicker().catch(() => {}); return; }
+      // Ctrl+S = 保存（矢量草稿落成 .svg）；Shift+Ctrl+S 还是导出图片
+      if (key === "s" && !e.shiftKey) { e.preventDefault(); saveDocuments().catch(() => {}); return; }
+      if (key === "s") { e.preventDefault(); openExportDialog(); return; }
+      if (key === "0") { e.preventDefault(); fitView(); return; }
+      if (key === "1") { e.preventDefault(); if (stage) { stage.scale({ x: 1, y: 1 }); updateZoom(); saveView(); } return; }
+      if (key === "=" || key === "+") { e.preventDefault(); zoomAt(1.2); return; }
+      if (key === "-") { e.preventDefault(); zoomAt(1 / 1.2); return; }
+      if (e.shiftKey && key === "a") { e.preventDefault(); clearSelection(); return; }
+      // 图层顺序：Ctrl+] 向顶层、Ctrl+[ 向底层（与面板自顶向下的排列一致）
+      if (key === "]" || key === "}") { e.preventDefault(); moveSelected("up").catch(() => {}); return; }
+      if (key === "[" || key === "{") { e.preventDefault(); moveSelected("down").catch(() => {}); return; }
+      return;
+    }
+    // 对象选择：方向键微移选中图形，Delete / Backspace 删除（只对矢量层生效）
+    if (tool === "pick" && vecSel) {
+      const step = e.shiftKey ? 10 : 1;
+      if (e.key === "Delete" || e.key === "Backspace") {
+        e.preventDefault();
+        deleteSelectedElement().catch(() => {});
+        return;
+      }
+      if (e.key.startsWith("Arrow")) {
+        e.preventDefault();
+        const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
+        const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
+        moveSelectedElement(dx, dy).catch(() => {});
+        return;
+      }
+    }
+    if (!tool && !cropMode && e.key.startsWith("Arrow") && selectedIndex != null) {
+      const l = findLayer(selectedIndex);
+      const node = layerNodes.get(selectedIndex);
+      if (!node || !l || l.locked) return;
+      e.preventDefault();
+      const step = e.shiftKey ? 10 : 1;
+      const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
+      const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
+      if (standalone) pushLocalEdit();
+      node.move({ x: dx, y: dy });
+      saveLayerOffset(l.index, (l.offsetX || 0) + dx, (l.offsetY || 0) + dy);
+      imageLayer.batchDraw(); uiLayer.batchDraw();
+      return;
+    }
+    if (cropMode) {
+      // 裁剪模式：Enter 应用、方向键微调（Shift 加速）、Esc 取消
+      if (e.key === "Enter" || e.key === "NumpadEnter") { e.preventDefault(); applyCrop().catch((err) => setSendStatus(`裁剪失败：${err.message}`)); return; }
+      if (e.key.startsWith("Arrow") && cropRect) {
+        e.preventDefault();
+        const step = e.shiftKey ? 10 : 1;
+        const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
+        const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
+        cropRect = fitCropRect({ ...cropRect, x: cropRect.x + dx, y: cropRect.y + dy });
+        drawCrop(); updateCropBar();
+        return;
+      }
+    }
+    if (e.key === "Escape") { if (selection) clearSelection(); else if (tool) setTool(null); return; }
+    // Adobe 风格快捷键：V 选择/移动、H 抓手、M 矩形选区、L 多边形、B 手绘、C 裁剪；
+    // 同时保留 R/P/Q 旧别名。
+    if (key === "v") setTool(null);
+    else if (key === "h") setTool("pan");
+    else if (key === "m" || key === "r") setTool("rect");
+    else if (key === "l" || key === "p") setTool("poly");
+    else if (key === "q") setTool("free");
+    else if (key === "c") requestCrop();
+    else if (key === "b") setTool("brush");
+    else if (key === "u") setTool("shape");
+    else if (key === "k") setTool("fill");
+    else if (key === "g") setTool("gradient");
+    // T 会聚焦文字输入框：不 preventDefault 的话这个 "t" 会被打进文本框里
+    else if (key === "t") { e.preventDefault(); setTool("text"); }
+    else if (key === "a") { e.preventDefault(); setTool("pick"); }
+    else if(key==="x" && maskTarget){
+      maskTarget.mode=maskTarget.mode==="hide"?"reveal":"hide";
+      $("mask-mode").value=maskTarget.mode;
+    }
+    else if (key === "x") swapColors();
+    else if (key === "d") resetColors();
+    else if (key === "[" || key === "]") {
+      if (!PAINT_TOOLS.includes(tool)) return;
+      e.preventDefault();
+      const step = (e.shiftKey ? 5 : 1) * (key === "]" ? 1 : -1);
+      paint.brush.size = Math.max(1, Math.min(600, paint.brush.size + step));updateRing();
+      syncPaintInputs();
+    }
+  });
+
+  async function moveSelected(direction, targetIndex, index = selectedIndex) {
+    const doc = currentDoc();
+    if (!doc || index == null) return;
+    const ids = doc.layerIndexes;
+    const pos = ids.indexOf(index);
+    const target = targetIndex == null ? pos + (direction === "up" ? 1 : -1) : ids.indexOf(targetIndex);
+    if (pos < 0 || target < 0 || target >= ids.length || target === pos) return;
+    if (standalone) {
+      pushLocalEdit();
+      ids.splice(pos, 1);
+      ids.splice(target, 0, index);
+      selectedIndex = index;
+      renderLayers(); renderPanel();
+      return;
+    }
+    const r = await callTool("move_layer", { index, direction, targetIndex });
+    applyState(r.structuredContent);
+  }
+
+  // 独立预览（无宿主时）：允许拖拽本地图片即时体验，不写回任何数据
+  function enableStandalone() {
+    standalone = true;
+    setSendStatus("独立预览 · 拖入图片体验");
+    $("hint").textContent = "拖入本地 PNG 体验叠加预览（不依赖宿主）";
+    const ws = $("workspace");
+    ws.addEventListener("dragover", (e) => { e.preventDefault(); });
+    ws.addEventListener("drop", (e) => {
+      e.preventDefault();
+      importFiles(e.dataTransfer?.files).catch(() => {});
+    });
+  }
+
+  // Project library, revision browser and non-destructive layer controls.
+  const studio=$("studio"), studioBody=$("studio-body");
+  let studioBusy=false;
+  function studioText(tag,value,parent=studioBody){
+    const node=document.createElement(tag);
+    node.textContent=value;
+    parent.append(node);
+    return node;
+  }
+  function line(label){
+    const row=studioText("div","");
+    row.className="studio-line";
+    if(label) studioText("span",label,row);
+    return row;
+  }
+  async function studioRun(fn){
+    if(studioBusy) return;
+    studioBusy=true;
+    $("studio-error").textContent="";
+    try { await fn(); }
+    catch(e) { $("studio-error").textContent=e.message; setSendStatus(e.message); }
+    finally { studioBusy=false; }
+  }
+  function studioButton(row,label,fn,primary=false){
+    const b=studioText("button",label,row);
+    if(primary) b.className="primary";
+    b.onclick=()=>studioRun(fn);
+    return b;
+  }
+  function studioPage(title){
+    studio.className="";
+    studioBody.replaceChildren();
+    $("studio-title").textContent=title;
+    if(!studio.open) studio.showModal();
+  }
+  $("studio-close").onclick=()=>{if(!studioBusy)studio.close();};
+  studio.oncancel=e=>{if(studioBusy)e.preventDefault();};
+
+  const versions=async args=>(await callTool("project_versions",args)).structuredContent;
+  async function displayRevision(args){
+    const data=await versions(args);
+    teardownPaint();
+    applyState(data);
+    studio.close();
+    setSendStatus("已打开「"+data.activeDocument.name+"」");
+  }
+  function localTime(at){return new Date(at).toLocaleString("zh-CN",{hour12:false});}
+  async function openLibrary(){
+    studioPage("项目库");
+    studioText("small","项目独立保存在本机。会话删除后仍可从这里重新打开。");
+    const {projects}=await versions({action:"list"});
+    if(!projects.length) studioText("p","暂无项目。新建标签页或导入图片后会自动保存。");
+    for(const p of projects){
+      const row=line(p.name);
+      studioText("small",p.width+"×"+p.height+" · "+p.count+" 层 · "+localTime(p.updated),row);
+      studioButton(row,"打开",()=>displayRevision({action:"open",key:p.key}),true);
+    }
+  }
+  async function openHistory(){
+    studioPage("历史版本 · "+(currentDoc()?.name||"未打开项目"));
+    if(!currentDoc()){studioText("p","先从项目库打开项目。");return;}
+    const h=await versions({action:"history"});
+    const bar=line("");
+    const name=studioText("input","",bar);
+    name.placeholder="快照名称";name.maxLength=80;
+    studioButton(bar,"创建快照",async()=>{
+      await versions({action:"snapshot",label:name.value});
+      await openHistory();
+    },true);
+    studioText("small","最近 100 个编辑版本。命名快照单独保留，恢复会新增一个版本。");
+    for(const [title,items] of [["命名快照",h.snapshots],["编辑记录",h.versions],["其他分支",h.branches]]){
+      if(!items?.length)continue;
+      studioText("h4",title);
+      for(const v of items){
+        const row=line(v.label);
+        studioText("small",localTime(v.at),row);
+        if(v.id===h.current) studioText("strong","当前",row);
+        else studioButton(row,"恢复",()=>displayRevision({action:"restore",versionId:v.id}));
+      }
+    }
+  }
+  async function studioStart(fn){
+    if(text.items.length) await bakeTexts({reason:"save"});
+    if(paint.session || maskTarget) setTool(null);
+    await fn();
+  }
+  $("library-open").onclick=()=>studioRun(()=>studioStart(openLibrary));
+  $("versions-open").onclick=()=>studioRun(()=>studioStart(openHistory));
+
+  function maskPoints(l){
+    if(!selection?.points?.length) throw Error("请先在画布绘制矩形、多边形或手绘选区");
+    let pts=selection.points;
+    if(selection.kind==="rect"){
+      const [[x,y],[r,b]]=pts;
+      pts=[[x,y],[r,y],[r,b],[x,b]];
+    }
+    const transform=layerNodes.get(l.index).getTransform().copy().invert();
+    return downsample(pts,600).map(([x,y])=>{
+      const p=transform.point({x,y});
+      return [p.x,p.y];
+    });
+  }
+  function showEffects(mode,focusId=null){
+    const l=findLayer(selectedIndex);
+    if(!l || !currentDoc()?.layerIndexes.includes(l.index)) throw Error("请先在左侧选择目标图层");
+    const fx=l.effects||{};
+    const titles={mask:"图层蒙版",adjust:"调整层",smart:"智能对象"};
+    studioPage(titles[mode]+" · "+l.name);
+    if(mode==="adjust")studio.className="adjust-dialog";
+    async function change(action,params={}){
+      const r=await callTool("layer_effects",{index:l.index,action,...params});
+      applyState(r.structuredContent);
+      if(action==="adjust"){studio.close();return;}
+      showEffects(mode);
+    }
+    const hasBelow=currentDoc().layerIndexes.indexOf(l.index)>0;
+    let below=fx.mask?!!fx.mask.below:hasBelow;
+    function maskColors(owner,id){
+      const selected=!!selection?.points?.length;
+      const row=line((owner.mask?"替换":"创建")+(selected?" · 选区":" · 整层"));
+      for(const [color,label] of [["black","黑色蒙版"],["white","白色蒙版"]]){
+        const black=color==="black";
+        const b=studioButton(row,label,async()=>{
+          const args={index:l.index,action:"mask",color,...(id?{id}:{below})};
+          if(selected)args.points=maskPoints(l);
+          const r=await callTool("layer_effects",args);
+          applyState(r.structuredContent);
+          studio.close();
+          if(!l.locked && layerShown(l) && (!id||owner.enabled)){
+            setTool("brush",black?"reveal":"hide",id);
+            setSendStatus(label+"已应用 · "+(black?"白笔恢复":"黑笔隐藏")+" · X 切换黑白笔");
+          }else setSendStatus("已应用"+label+"，请启用调整并显示、解锁图层后涂抹");
+        });
+        b.className="mask-"+color;
+        b.title=(selected?(black?"选区内隐藏，外部显示":"选区内显示，外部隐藏"):(black?"全部隐藏":"全部显示"))+(owner.mask?"，替换原蒙版及笔触":"");
+      }
+    }
+    if(mode==="mask"){
+      studioText("small",selection?.points?.length?"黑色隐藏选区内、显示外部，白色相反。创建后可反相。":"黑色隐藏整层，白色显示整层。也可以先绘制选区。");
+      if(hasBelow||fx.mask?.below){
+        const scope=line("作用范围");
+        const select=studioText("select","",scope);
+        for(const [value,label] of [["all","当前层及下方图层"],["self","仅当前层"]]){
+          studioText("option",label,select).value=value;
+        }
+        select.value=below?"all":"self";
+        select.onchange=()=>studioRun(async()=>{
+          below=select.value==="all";
+          if(fx.mask)await change("maskScope",{below});
+        });
+        studioText("small","跨层蒙版在当前图层边界内生效。切换范围保留原有笔触。");
+      }
+      maskColors(fx);
+      const brushes=line("画笔");
+      for(const [mode,label] of [["hide","黑笔隐藏"],["reveal","白笔恢复"]]){
+        studioButton(brushes,label,async()=>{
+          if(l.locked||!layerShown(l))throw Error("请先解锁并显示图层");
+          if(!fx.mask && below){
+            const r=await callTool("layer_effects",{index:l.index,action:"mask",color:mode==="hide"?"white":"black",below});
+            applyState(r.structuredContent);
+          }
+          studio.close();setTool("brush",mode);
+        },mode===(fx.mask?.invert?"reveal":"hide"));
+      }
+      const row=line(fx.mask?(fx.mask.enabled?"已启用":"已停用"):"尚未添加");
+
+      if(fx.mask){
+        studioButton(row,"反相",()=>change("invertMask"));
+        studioButton(row,fx.mask.enabled?"停用":"启用",()=>change("toggleMask"));
+        studioButton(row,"移除",()=>change("removeMask"));
+      }
+    }else if(mode==="adjust"){
+      studioText("small","仅调整当前图层。保存后，点左侧蒙版涂抹，点右侧参数修改效果。");
+      let editing=null,frame=0;
+      const readValues=()=>({...editing?.values,...Object.fromEntries(Object.entries(controls).map(([k,v])=>[k,Number(v.value)/100]))});
+      function preview(){
+        frame=0;
+        const node=layerNodes.get(l.index);
+        if(!node||!studio.open||findLayer(l.index)!==l)return;
+        const items=fx.adjustments||[],values=readValues();
+        const adjustments=editing?items.map(a=>a.id===editing.id?{...a,values}:a):[...items,{enabled:true,values}];
+        applyLayerVisual(node,{...l,effects:{...fx,adjustments}});
+        node.getLayer()?.batchDraw();
+      }
+      studio.onclose=()=>{
+        if(frame)cancelAnimationFrame(frame);
+        studio.onclose=null;
+        const node=layerNodes.get(l.index);
+        if(node && findLayer(l.index)===l){
+          applyLayerVisual(node,l);
+          node.getLayer()?.batchDraw();
+        }
+      };
+      const controls={};
+      for(const [key,label] of [["brightness","亮度"],["contrast","对比度"],["saturation","饱和度"]]){
+        const row=line(label);
+        const slider=studioText("input","",row);
+        slider.type="range";slider.min=-100;slider.max=100;slider.value=0;
+        const val=studioText("output","0",row);
+        slider.oninput=()=>{val.textContent=slider.value+"%";if(!frame)frame=requestAnimationFrame(preview);};
+        controls[key]=slider;
+      }
+      const add=studioButton(line(""),"添加调整层",()=>change("adjust",{
+        ...(editing?{id:editing.id}:{}),
+        values:readValues()
+      }),true);
+      for(const [i,item] of (fx.adjustments||[]).entries()){
+        const row=line("调整 "+(i+1)+" · "+adjustmentLabels(item.values).join(" "));
+        function editItem(){
+          editing=item;add.textContent="更新调整 "+(i+1);
+          for(const [k,v] of Object.entries(controls)){v.value=Math.round((item.values[k]||0)*100);v.oninput();}
+        }
+        studioButton(row,"编辑",editItem);
+        if(item.id===focusId)editItem();
+        maskColors(item,item.id);
+        if(item.mask){
+          studioButton(row,"反相蒙版",()=>change("invertMask",{id:item.id}));
+          studioButton(row,item.mask.enabled?"停用蒙版":"启用蒙版",()=>change("toggleMask",{id:item.id}));
+          studioButton(row,"重置蒙版",()=>change("removeMask",{id:item.id}));
+        }
+        studioButton(row,item.enabled?"停用":"启用",()=>change("toggleAdjustment",{id:item.id}));
+        studioButton(row,"移除",()=>change("removeAdjustment",{id:item.id}));
+      }
+    }else{
+      studioText("small","保留转换时的原件。替换内容后仍可恢复原件，图层位置和效果保留。");
+      const row=line(fx.original?"原件已保护":"普通图层");
+      if(!fx.original) studioButton(row,"转为智能对象",()=>change("smart"),true);
+      else {
+        const input=studioText("input","",row);
+        input.type="file";input.accept="image/png,image/jpeg,image/webp";input.hidden=true;
+        input.onchange=()=>studioRun(async()=>{
+          const file=input.files[0]; if(!file)return;
+          const r=await callTool("replace_layer_image",{index:l.index,dataUrl:await readFileAsDataUrl(file)});
+          applyState(r.structuredContent);showEffects(mode);
+        });
+        studioButton(row,"替换内容",()=>input.click(),true);
+        studioButton(row,"恢复原件",()=>change("restoreOriginal"));
+        studioButton(row,"解除保护",()=>change("detach"));
+      }
+    }
+  }
+  for(const mode of ["mask","adjust","smart"]) $("fx-"+mode).onclick=()=>studioRun(()=>studioStart(()=>showEffects(mode)));
+
+  boot();
+})();
+

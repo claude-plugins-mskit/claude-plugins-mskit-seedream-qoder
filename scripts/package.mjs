@@ -1,0 +1,168 @@
+#!/usr/bin/env node
+/**
+ * 生成可直接放入 Qoder 测试的插件 ZIP（不依赖 zip / 7z）。
+ * 用法：node scripts/package.mjs [--output <zip路径>]
+ * 默认输出：releases/mskit-seedream-<version>.zip
+ */
+import { existsSync, readdirSync, readFileSync, statSync, mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { deflateRawSync } from "node:zlib";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const args = process.argv.slice(2);
+const outputIndex = args.indexOf("--output");
+if (outputIndex >= 0 && !args[outputIndex + 1]) {
+  console.error("--output 后需要 ZIP 路径");
+  process.exit(1);
+}
+const plugin = JSON.parse(readFileSync(join(root, ".claude-plugin", "plugin.json"), "utf8"));
+const mcpConfig = readFileSync(join(root, ".mcp.json"), "utf8");
+if (mcpConfig.includes("${CLAUDE_PLUGIN_ROOT}")) {
+  console.error(".mcp.json 仍使用 CLAUDE_PLUGIN_ROOT；Qoder 需要 QODER_PLUGIN_ROOT。");
+  process.exit(1);
+}
+if (!plugin.hooks) {
+  console.error("plugin.json 缺少 hooks 声明，SessionStart 钩子不会运行。");
+  process.exit(1);
+}
+const folder = `mskit-seedream-${plugin.version}`;
+const output = resolve(root, outputIndex >= 0 ? args[outputIndex + 1] : `releases/${folder}.zip`);
+
+// 只收集插件运行、开发与重新构建所需的目录。
+const includedRoots = [
+  ".claude-plugin", ".mcp.json", ".gitignore", "LICENSE", "README.md", "QODER-TEST.md",
+  "assets", "hooks", "node-server", "scripts", "skills", "thread-app",
+];
+const excludedDirs = new Set([
+  ".git", ".workbuddy", "node_modules", "dist", "dist-modules", "build",
+  "lib", "libs", "vendor", ".venv", "venv", "__pycache__", "releases",
+]);
+const excludedFiles = new Set(["preview.html", ".DS_Store", "Thumbs.db"]);
+
+function excludedFile(name) {
+  return excludedFiles.has(name) || /\.(log|zip|pyc|pyo|swp|swo)$/i.test(name)
+    || name.startsWith("_confirm-check") || name === ".env" || name.startsWith(".env.");
+}
+
+function walk(dir, out = [], runtime = false) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if ((excludedDirs.has(entry.name) && !(runtime && entry.name === "lib")) || excludedFile(entry.name)) continue;
+    const full = join(dir, entry.name);
+    if (entry.isSymbolicLink()) continue;
+    if (entry.isDirectory()) walk(full, out, runtime);
+    else if (entry.isFile()) out.push(full);
+  }
+  return out;
+}
+
+const files = includedRoots.flatMap((name) => {
+  const full = join(root, name);
+  try {
+    return statSync(full).isDirectory() ? walk(full) : [full];
+  } catch {
+    return [];
+  }
+}).sort();
+
+for (const required of ["scripts/mskit-mcp-seedream.js", "scripts/mskit-seedream-bitmap.js"]) {
+  if (!files.includes(join(root, required))) {
+    console.error(`缺少构建产物 ${required}，请先在 node-server 和 thread-app 中分别执行 npm run build。`);
+    process.exit(1);
+  }
+}
+
+// Sharp uses native libraries. Ship the build host's runtime and its JS dependencies.
+const native = process.platform + "-" + process.arch;
+const modules = join(root, "node-server", "node_modules");
+for (const dep of ["sharp", "semver", "detect-libc", "@img/colour", "@img/sharp-" + native, "@img/sharp-libvips-" + native]) {
+  const dir = join(modules, dep);
+  if (dep.includes("libvips") && !existsSync(dir)) continue;
+  // Include lib/ (JS, DLL and .node) which the normal source walker excludes.
+  files.push(...walk(dir, [], true));
+}
+console.log("Sharp runtime: " + native);
+
+const crcTable = new Uint32Array(256);
+for (let n = 0; n < 256; n++) {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  crcTable[n] = c >>> 0;
+}
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (const byte of buf) c = crcTable[(c ^ byte) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+function dosDateTime(date) {
+  const year = Math.max(1980, date.getFullYear());
+  return { time: (date.getHours() << 11) | (date.getMinutes() << 5) | (date.getSeconds() >> 1),
+    date: ((year - 1980) << 9) | ((date.getMonth() + 1) << 5) | date.getDate() };
+}
+function header({ name, crc, size, compressedSize, offset, date }) {
+  const h = Buffer.alloc(30);
+  h.writeUInt32LE(0x04034b50, 0);
+  h.writeUInt16LE(20, 4);
+  h.writeUInt16LE(0x800, 6);
+  h.writeUInt16LE(8, 8);
+  h.writeUInt16LE(date.time, 10);
+  h.writeUInt16LE(date.date, 12);
+  h.writeUInt32LE(crc, 14);
+  h.writeUInt32LE(compressedSize, 18);
+  h.writeUInt32LE(size, 22);
+  h.writeUInt16LE(Buffer.byteLength(name), 26);
+  h.writeUInt16LE(0, 28);
+  return h;
+}
+
+const locals = [];
+const centrals = [];
+let offset = 0;
+let totalSize = 0;
+for (const file of files) {
+  const data = readFileSync(file);
+  const compressed = deflateRawSync(data, { level: 9 });
+  const crc = crc32(data);
+  const stat = statSync(file);
+  const date = dosDateTime(stat.mtime);
+  const name = Buffer.from(`${folder}/${relative(root, file).split(sep).join("/")}`, "utf8");
+  const local = Buffer.concat([header({ name, crc, size: data.length, compressedSize: compressed.length, offset, date }), name, compressed]);
+  locals.push(local);
+
+  const central = Buffer.alloc(46);
+  central.writeUInt32LE(0x02014b50, 0);
+  central.writeUInt16LE(20, 4);
+  central.writeUInt16LE(20, 6);
+  central.writeUInt16LE(0x800, 8);
+  central.writeUInt16LE(8, 10);
+  central.writeUInt16LE(date.time, 12);
+  central.writeUInt16LE(date.date, 14);
+  central.writeUInt32LE(crc, 16);
+  central.writeUInt32LE(compressed.length, 20);
+  central.writeUInt32LE(data.length, 24);
+  central.writeUInt16LE(name.length, 28);
+  central.writeUInt16LE(0, 30);
+  central.writeUInt16LE(0, 32);
+  central.writeUInt16LE(0, 34);
+  central.writeUInt16LE(0, 36);
+  central.writeUInt32LE(0, 38);
+  central.writeUInt32LE(offset, 42);
+  centrals.push(Buffer.concat([central, name]));
+  offset += local.length;
+  totalSize += data.length;
+}
+
+const centralBuffer = Buffer.concat(centrals);
+const end = Buffer.alloc(22);
+end.writeUInt32LE(0x06054b50, 0);
+end.writeUInt16LE(files.length, 8);
+end.writeUInt16LE(files.length, 10);
+end.writeUInt32LE(centralBuffer.length, 12);
+end.writeUInt32LE(offset, 16);
+end.writeUInt16LE(0, 20);
+
+mkdirSync(dirname(output), { recursive: true });
+writeFileSync(output, Buffer.concat([...locals, centralBuffer, end]));
+console.log(`已生成：${output}`);
+console.log(`文件数：${files.length}；压缩包：${(statSync(output).size / 1024).toFixed(1)} KB；源文件：${(totalSize / 1024).toFixed(1)} KB`);
+console.log("仅含 Sharp 运行依赖，未包含其他 node_modules、dist、dist-modules、vendor、.git、.workbuddy、预览页与 ZIP 包。");

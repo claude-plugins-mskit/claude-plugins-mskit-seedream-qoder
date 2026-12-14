@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/scripts/session_start.py\"",
+            "command": "node \"${QODER_PLUGIN_ROOT}/hooks/scripts/session_start.mjs\"",
             "timeout": 10
           }
         ]

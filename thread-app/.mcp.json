@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "mskit-seedream-bitmap": {
+      "command": "${QODER_NODE_RUNTIME}",
+      "args": [
+        "${QODER_PLUGIN_ROOT}/scripts/mskit-seedream-bitmap.js"
+      ],
+      "env": {
+        "QODER_SESSION_ID": "${QODER_SESSION_ID}"
+      }
+    }
+  }
+}

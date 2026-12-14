@@ -1,0 +1,17 @@
+{
+  "name": "mskit-seedream-bitmap-app",
+  "version": "5.9.2",
+  "private": true,
+  "type": "module",
+  "description": "SeedreamKit 位图工作台（thread 型 MCP App）：界面与依赖全部内联进单文件服务器",
+  "scripts": {
+    "build": "vite build",
+    "start": "node ../scripts/mskit-seedream-bitmap.js",
+    "dev": "npm --prefix ../node-server run build:modules && node server.mjs",
+    "test": "node test.mjs && node test-layer-drag.mjs && node test-project-ui.mjs && node test-visibility.mjs && node test-workspace.mjs",
+    "preview": "node build-preview.mjs"
+  },
+  "devDependencies": {
+    "vite": "^8.4.2"
+  }
+}

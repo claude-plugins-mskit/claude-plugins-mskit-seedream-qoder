@@ -1,6 +1,6 @@
 ---
 name: mskit-seedream-image-generation
-description: Seedream 图像生成 MCP 服务器的使用指南，覆盖会话启动自动检查配置状态（已配置则简报、未配置则拉起 open_config_panel 表单）、首次配置 API Key（含内嵌配置界面）、文生图、图生图、多图融合、组图生成与图层拆分。当用户要求生成图片、画图、改图、换风格、融合多张图、制作连环画或故事书、拆分图层、生成透明背景，或说「配置」「填 key」「我的 API Key 是…」「打开配置界面」「用表单配置」要求配置密钥，或需要调用 text_to_image、image_to_image、multi_image_fusion、sequential_generation、browse_images、get_model_info、configure、get_config、set_base_uri、set_api_key、set_model_id、open_config_panel、read_config_for_panel、save_config_from_panel 工具，确认当前模型能力与尺寸档位，排查 401/402/403/413/429 报错，以及找回已保存的图片时使用本技能。Use when generating or editing images via the Seedream MCP server, or when the user needs to configure the API key in chat or in the embedded MCP App panel.
+description: Seedream 图像生成 MCP 服务器的使用指南，覆盖会话启动自动检查配置状态（已配置则简报、未配置则拉起 open_config_panel 表单）、首次配置 API Key（含内嵌配置界面）、文生图、图生图、多图融合、组图生成与图层拆分。当用户要求生成图片、画图、改图、换风格、融合多张图、制作连环画或故事书、拆分图层、生成透明背景，或说「配置」「填 key」「我的 API Key 是…」「打开配置界面」「用表单配置」要求配置密钥，或需要调用 text_to_image、image_to_image、multi_image_fusion、sequential_generation、browse_images、get_model_info、configure、get_config、set_base_uri、set_api_key、set_model_id、open_config_panel、read_config_for_panel、save_config_from_panel 工具，确认当前模型能力与尺寸档位，排查 401/402/403/413/429 报错，以及找回已保存的图片时使用本技能。Use when generating or editing images via the Seedream MCP server, or when the user needs to configure the API key in chat or in the embedded MCP App panel. 用户在 Qoder 侧栏的位图工作台里做图层级修改（取某层参考、替换单层、调混合模式与影调、裁剪画布）时，改用技能 mskit-seedream-bitmap-workbench。
 ---
 
 # Seedream 图像生成指南
@@ -110,6 +110,19 @@ description: Seedream 图像生成 MCP 服务器的使用指南，覆盖会话�
 - API 返回的图片 URL 仅保留 24 小时，过期即失效；引用历史图片一律使用本地保存路径
 - 保存路径可直接作为 `image` 参数回流：先 `browse_images` 定位历史图，再以该路径作参考图生成新图
 - 保存目录默认 30 天自动清理、总量 10GB 上限，重要图片请让用户另行归档
+
+## 与位图工作台的分工
+
+插件里还注册了第二个 MCP server `mskit-seedream-bitmap`（Qoder thread 侧栏的位图工作台），是另一套工具集合：标签页与图层、按粒度取图、局部改写、非破坏调整、裁剪与合并。两者共用同一份 `~/.mskit/.env` 配置，但**产物落点不同**：
+
+- 本技能的工具（`text_to_image` / `image_to_image` / `multi_image_fusion` / `sequential_generation`）把图存到 `~/.mskit/images/<日期>/<工具>/`，**不会出现在工作台里**。
+- 工作台的 `generate_bitmap` 把图写进当前位图会话目录 `~/.mskit/seedream/<hash>/` 并注册成标签页。
+
+判断规则：
+
+- 用户对着侧栏工作台提要求，或说到「图层 / 标签页 / A 图 B 图 / 只改这一块 / 换掉这一层 / 合成分层图」→ 改用技能 `mskit-seedream-bitmap-workbench`，不要调本技能的工具（产物会落在工作台外面）。
+- 用户只是要一张图、没有工作台上下文，或在对话里直接贴参考图 → 用本技能。
+- 工作台里的生成最终仍由本 server 的客户端与同一份模型配置执行，报 401/402/403 时按本文档「关键参数规则」与 `references/troubleshooting.md` 处理，不要另找配置入口。
 
 ## 深入阅读
 

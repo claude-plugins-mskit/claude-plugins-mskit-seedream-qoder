@@ -1,19 +1,23 @@
 {
   "mcpServers": {
     "mskit-mcp-seedream": {
-      "command": "uv",
+      "command": "${QODER_NODE_RUNTIME}",
       "args": [
-        "run",
-        "--project",
-        "${CLAUDE_PLUGIN_ROOT}/scripts",
-        "python",
-        "${CLAUDE_PLUGIN_ROOT}/scripts/mskit-mcp-seedream/main.py",
+        "${QODER_PLUGIN_ROOT}/scripts/mskit-mcp-seedream.js",
         "--transport",
         "stdio"
       ],
       "env": {
-        "UV_PROJECT_ENVIRONMENT": "${CLAUDE_PLUGIN_DATA}/venv",
-        "PYTHONUTF8": "1"
+        "QODER_SESSION_ID": "${QODER_SESSION_ID}"
+      }
+    },
+    "mskit-seedream-bitmap": {
+      "command": "${QODER_NODE_RUNTIME}",
+      "args": [
+        "${QODER_PLUGIN_ROOT}/scripts/mskit-seedream-bitmap.js"
+      ],
+      "env": {
+        "QODER_SESSION_ID": "${QODER_SESSION_ID}"
       }
     }
   }
