@@ -36,7 +36,7 @@ export function openFolder(input,create=false){
   noLink(projectFile);noLink(base);noLink(root);noLink(path.join(base,"seedream-projects"));
   let meta,created=false;
   if(!fs.existsSync(projectFile)){
-    if(!create)throw Error("找不到项目文件，请重新选择项目目录");
+    if(!create)throw Error("打开失败：文件夹下没有 seedream.project.json 项目文件");
     if(fs.existsSync(base))throw Error("已有 .seedream 数据但缺少项目文件，请先恢复 seedream.project.json");
     meta={format:"SeedreamKit.workspace",version:1,id:createHash("sha256").update(randomUUID()).digest("hex"),createdAt:new Date().toISOString()};
     created=true;
@@ -62,6 +62,15 @@ export function openFolder(input,create=false){
   }
   return {directory,projectFile,root,assets,id,created,meta};
 }
+/** 新建项目：只允许在空文件夹里初始化，绝不往已有资料的目录写项目索引。 */
+export function createFolderProject(input){
+  const directory=checkDir(input);
+  // Finder 会在空文件夹里写入视图设置。仅忽略该普通文件，保留其他隐藏文件和链接的保护。
+  const entries=fs.readdirSync(directory,{withFileTypes:true});
+  if(entries.some(entry=>entry.name!==".DS_Store" || !entry.isFile()))
+    throw Error("新建项目失败：文件夹不为空，请选择一个空文件夹");
+  return openFolder(directory,true);
+}
 export function currentFolder(){
   const p=pointer();
   if(!fs.existsSync(p)){
@@ -82,9 +91,60 @@ export function currentFolder(){
   return w;
 }
 export async function chooseFolder(){
+  if(process.platform==="darwin"){
+    // Standard Additions 直接返回 POSIX 路径。取消选择时沿用空字符串约定。
+    const script=`try
+      set pickedFolder to choose folder with prompt "SeedreamKit · 选择项目文件夹"
+      return POSIX path of pickedFolder
+    on error number -128
+      return ""
+    end try`;
+    try{
+      const {stdout}=await promisify(execFile)("/usr/bin/osascript",["-e",script],{
+        encoding:"utf8",timeout:115000
+      });
+      return stdout.replace(/\r?\n$/,"");
+    }catch(error){
+      if(error.killed)throw Error("选择文件夹超时，请重新点击「浏览」");
+      const reason=error.stderr?.trim()||error.code||"未知错误";
+      throw Error(`无法打开 macOS 文件夹选择器（${reason}），请在输入框粘贴文件夹的完整路径`);
+    }
+  }
   if(process.platform!=="win32")throw Error("请在下方输入本机项目文件夹的绝对路径");
   const script="[Console]::OutputEncoding=[Text.Encoding]::UTF8;Add-Type -AssemblyName System.Windows.Forms;$f=New-Object System.Windows.Forms.FolderBrowserDialog; $f.Description='SeedreamKit - Open project folder';if($f.ShowDialog() -eq 'OK'){[Console]::Write($f.SelectedPath)};$f.Dispose()";
   const exe=path.join(process.env.SystemRoot,"System32","WindowsPowerShell","v1.0","powershell.exe");
   const {stdout}=await promisify(execFile)(exe,["-NoProfile","-STA","-NonInteractive","-Command",script],{windowsHide:true,timeout:115000});
+  return stdout.trim();
+}
+export async function chooseSaveFile({fileName="export.png",ext="png"}={}){
+  const safeExt=["png","jpg","webp"].includes(String(ext).toLowerCase())?String(ext).toLowerCase():"png";
+  const safeName=(String(fileName||"export").replace(/[\\/:*?"<>|\x00-\x1f]/g,"_").trim().replace(/\.(png|jpe?g|webp)$/i,"")||"export")+"."+safeExt;
+  if(process.platform==="darwin"){
+    const script=`on run argv
+      set defaultName to item 1 of argv
+      try
+        set pickedFile to choose file name with prompt "SeedreamKit · 选择保存位置" default name defaultName
+        return POSIX path of pickedFile
+      on error number -128
+        return ""
+      end try
+    end run`;
+    try{
+      const {stdout}=await promisify(execFile)("/usr/bin/osascript",["-e",script,safeName],{encoding:"utf8",timeout:115000});
+      return stdout.replace(/\r?\n$/,"");
+    }catch(error){
+      if(error.killed)throw Error("选择保存位置超时，请重试");
+      const reason=error.stderr?.trim()||error.code||"未知错误";
+      throw Error(`无法打开 macOS 保存对话框（${reason}）`);
+    }
+  }
+  if(process.platform!=="win32")throw Error("当前平台不支持原生保存对话框");
+  const script="[Console]::OutputEncoding=[Text.Encoding]::UTF8;Add-Type -AssemblyName System.Windows.Forms;$d=New-Object System.Windows.Forms.SaveFileDialog;$d.Title='SeedreamKit - Choose save location';$d.FileName=$env:SEEDREAM_SAVE_NAME;$ext=$env:SEEDREAM_SAVE_EXT;$d.Filter=\"$($ext.ToUpper()) (*.$ext)|*.$ext|All files (*.*)|*.*\";$d.DefaultExt=$ext;$d.AddExtension=$true;$d.OverwritePrompt=$true;if($d.ShowDialog() -eq 'OK'){[Console]::Write($d.FileName)};$d.Dispose()";
+  const exe=path.join(process.env.SystemRoot,"System32","WindowsPowerShell","v1.0","powershell.exe");
+  const {stdout}=await promisify(execFile)(exe,["-NoProfile","-STA","-NonInteractive","-Command",script],{
+    env:{...process.env,SEEDREAM_SAVE_NAME:safeName,SEEDREAM_SAVE_EXT:safeExt},
+    windowsHide:true,
+    timeout:115000,
+  });
   return stdout.trim();
 }

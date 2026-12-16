@@ -4,27 +4,28 @@
 
 - **扩展名称**　SeedreamKit（插件标识 `mskit-seedream`，作者 MS&Kit）
 - **扩展类型**　应用型插件，包含两个本地 MCP 服务、Qoder 会话内嵌位图工作台、配置面板和会话启动提示。
-- **本次版本**　v5.9.2，以提交包内 `.claude-plugin/plugin.json` 为准。本次重点验证按会话自动恢复本地项目、无项目时直接进入面板，以及 5.9 系列新增的原图留存、SVG 栅格化与导入图片为图层。
-- **测试日期**　2026-12-14
-- **提交包**　`mskit-seedream-5.9.2.zip`，共 184 个文件，10,004,210 字节。
-- **SHA-256**　`F56F16CE6FF97E1F2DBB6CFFEEAC0A15A26890105429BF2C66581648AA4A495C`
+- **本次版本**　v5.10.12，以提交包内 `.claude-plugin/plugin.json` 为准。本次重点修复「选择保存位置」导出图片在桌面宿主 webview 中落盘为 0 字节的问题，并核验 Windows 与 macOS 两条导出路径的兼容性。
+- **测试日期**　2026-12-16
+- **提交包**　`mskit-seedream-5.10.12.zip`，共 184 个文件，10,057,919 字节。
+- **SHA-256**　`E7CE3563221A111E165B2F57293E83E9CC0FE1D67A3019E1F94D49ED7A1736A3`
 
-**自测结论**　两个发布服务均通过自动化回归。首次进入无项目的会话时，服务返回空面板状态，前端模拟测试确认不会主动弹出选目录窗口。已有本地项目可以恢复，工作台和 Agent 可以读取相同的工作目录。Qoder Desktop 实机挂载、系统文件选择器及真实付费生图仍待验收。
+**自测结论**　两个发布服务均通过自动化回归。首次进入无项目的会话时，服务返回空面板状态，前端模拟测试确认不会主动弹出选目录窗口。已有本地项目可以恢复，工作台和 Agent 可以读取相同的工作目录。本次新增的「选择保存位置」导出修复已用模拟测试覆盖 0 字节拦截与 Windows / macOS 回退路径，并从发布 ZIP 解压启动确认工具清单完整。Qoder Desktop 实机挂载、系统保存对话框及真实付费生图仍待验收。
 
 | 验证范围 | 本次结果 | 证据来源 |
 | --- | ---: | --- |
-| 位图 MCP 协议及业务 | 567 项断言通过 | `thread-app/test.mjs` |
+| 位图 MCP 协议及业务 | 618 项断言通过 | `thread-app/test.mjs` |
+| 导出落盘与跨平台兜底 | 通过，另行记录 | `thread-app/test-project-ui.mjs` |
 | 生图服务启动与参数校验 | 34 项检查通过 | `node-server/scripts/smoke-test.mjs` |
 | 模拟生图、配置与图片登记 | 48 项检查通过 | `node-server/scripts/integration-test.mjs` |
 | 工作台交互、本地目录与项目迁移 | 通过，另行记录 | 前端模拟脚本及 `test-workspace.mjs` |
 
-前三项合计 649 条通过记录。界面事件测试、跨进程目录测试和超时探针未计入该数字。
+前三项（位图 618 + 生图 34 + 集成 48）合计 700 条通过记录。界面事件测试、导出落盘与跨平台兜底、跨进程目录测试和超时探针未计入该数字。
 
 ## 2. 测试环境与前置条件
 
 **客户端与版本**
 
-- 目标宿主为 Qoder Desktop（Windows 10）。本次测试在 Windows 10 x64（10.0.19045）、Node.js v24.15.0 上执行，客户端版本未核实。
+- 目标宿主为 Qoder Desktop（Windows 10）。本次测试在 Windows 10 x64、Node.js v22.23.4 上执行，客户端版本未核实。导出兼容性覆盖 Windows（WebView2）与 macOS（Safari/WKWebView、Chromium）两条路径。
 - 通过标准输入输出（stdio）向解压后的 MCP 服务发送 JSON-RPC 请求。前端交互使用模拟宿主和事件测试。此前用户提供的界面截图仅作为问题背景。
 - 生图服务内部包版本为 `mskit-mcp-seedream-node@4.4.1`，与插件发布版本分别管理。
 
@@ -70,7 +71,7 @@
 **实际结果（脚本实测）**
 
 - 启动钩子输出版本及口令。工作台入口声明为 thread，资源地址为 `ui://seedream-bitmap/workbench.html`。
-- 位图服务的 47 个工具分为 10 组，45 个对模型可见。`read_bitmap_chunk` 和 `pick_bitmap_folder` 分别用于面板读取像素、调起本机文件夹选择器。模拟不支持该面板格式的客户端时，返回的工具清单与模型可见目录一致。
+- 位图服务的 51 个工具（50 个能力入口 + `describe_bitmap_tools`）分为 10 组。`read_bitmap_chunk` 和 `pick_bitmap_folder` 分别用于面板读取像素、调起本机文件夹选择器。`save_export_image` 用于在宿主模式下由服务端直接落盘导出图片，避免 webview 拦截浏览器下载产生 0 字节文件。模拟不支持该面板格式的客户端时，返回的工具清单与模型可见目录一致。
 - 6 张 PNG 被分为 4 个标签页，包含 1 个三层叠加项目和 3 个单图项目。测试样本的打开与刷新回执中均未出现 `base64,`，分块读取结果与源 PNG 相符。
 - 图层向右移动 1 像素后，画布选区起点 x=1 正确换算为图层内 x=0。清空选区后再次请求使用当前选区，服务拒绝操作，避免误改整层。
 
@@ -79,10 +80,10 @@
 **结果证据（关键输出摘录）**
 
 ```text
-SeedreamKit v5.9.2  ·  MS&Kit
+SeedreamKit v5.10.12  ·  MS&Kit
 AI 生图 · 多标签页 · 位图与 SVG 图层编辑
 在对话框输入「打开 SeedreamKit 工作台」即可打开工作台。
-位图工作台 thread 应用测试通过：567 项断言（隔离 HOME，6→多张 PNG；A-Z 标签、画布/裁剪/压平、取图与图层编辑）
+位图工作台 thread 应用测试通过：618 项断言（隔离 HOME，6→多张 PNG；A-Z 标签、画布/裁剪/压平、取图与图层编辑）
 ```
 
 ### 用例2｜生图配置、生成与图片登记（核心正向流程）
@@ -233,12 +234,45 @@ Originals, redraw, SVG rasterization, undo and image layer imports passed
 请求超时：tools/call 0 ok
 ```
 
+### 用例7｜「选择保存位置」导出落盘与 Windows / macOS 兼容
+
+**测试目标**　验证「选择保存位置」导出的图片不再落盘为 0 字节；当宿主 webview 对 File System Access API 支持不完整、或 macOS 不提供该 API 时，能自动回退到宿主原生下载并写出有效图片。
+
+**输入操作步骤与预期**
+
+1. 在 Chromium 环境中模拟 `showSaveFilePicker` 正常写入：写 ArrayBuffer 后通过 `getFile()` 读回校验字节数，等于源数据才算成功。
+2. 模拟写入"看似成功但落盘 0 字节"的半支持 webview：预期读回校验拦截 0 字节，改用 Uint8Array 重写一次并复核；仍为 0 字节则抛错，交给 `runExport` 回退到宿主保存。
+3. 模拟 macOS Safari / WKWebView（不存在 `showSaveFilePicker`）：预期标记 `fallback` 并回退宿主保存，不报错中断。
+4. 模拟用户取消（AbortError）：预期原样透传，状态显示"已取消保存"，不误写文件。
+5. 核验服务端下载目录解析：`downloadsDirs()` 含 Windows（`%USERPROFILE%\\Downloads` 与 OneDrive 重定向）、macOS（`~/Downloads`）、Linux（`xdg-user-dir`）三个分支；文件名净化正则同时覆盖两平台非法字符与控制字符。
+
+**实际结果（脚本实测）**
+
+| 场景 | 观察结果 |
+| --- | --- |
+| 正常写入 | ArrayBuffer 一次写入成功，读回字节数一致，文件名回填到界面。 |
+| 0 字节半支持 | 读回校验发现 0 字节，改用 Uint8Array 重写成功；两次皆 0 字节时抛错并回退宿主保存。 |
+| macOS 无 API | `typeof` 检查命中，标记 fallback 回退宿主保存，服务端写入 `~/Downloads`。 |
+| 用户取消 | AbortError 透传，不触发回退、不写文件。 |
+| 下载目录与文件名 | win32 / darwin / linux 三分支与 OneDrive、非法字符净化均有静态断言覆盖。 |
+
+**测试结论**　三条导出路径（macOS 原生 picker、macOS 无 API 回退、Windows WebView2 半支持回退）均通过；独立预览仍保留浏览器下载兜底。
+
+**结果证据（关键输出摘录）**
+
+```text
+Picker export byte verification and host fallback passed
+Cross-platform export fallback and download dir passed
+Host export dispatch (ui/download-file -> server fallback) passed
+```
+
 ## 4. 已知限制与注意事项
 
-1. **宿主验收**　建议在 Qoder Desktop 重新加载 v5.9.2，确认两个服务均已注册，输入“打开 SeedreamKit 工作台”，用大尺寸多层图片检查右侧面板、跨会话重开及真实鼠标拖动。协议返回成功不能单独证明页面已挂载。
-2. **上次问题复核**　发布包内的生图测试已直接使用正式脚本，`QODER-TEST.md` 安装示例也已更新为 5.9.2。
+1. **宿主验收**　建议在 Qoder Desktop 重新加载 v5.10.12，确认两个服务均已注册，输入“打开 SeedreamKit 工作台”，用大尺寸多层图片检查右侧面板、跨会话重开及真实鼠标拖动。协议返回成功不能单独证明页面已挂载。
+2. **导出验收**　在 Windows 与 macOS 各选一次「选择保存位置」导出，确认落盘文件非空、可正常打开；若宿主 webview 拦截导致回退，请到本机「下载」目录查找。真实 Qoder 宿主内的系统保存对话框仍建议实机复验。
+3. **上次问题复核**　发布包内的生图测试已直接使用正式脚本，`QODER-TEST.md` 安装示例也已更新为 5.10.12。
 3. **蒙版范围**　旧蒙版保留原作用范围。需要遮挡下方图层时，应选择“当前层及下方图层”。作用范围受蒙版所在层的图像边界限制。启用跨层蒙版时，直接裁剪和同步缩放图层像素受限，建议保留项目快照后在副本上合并处理。
 4. **项目迁移与备份**　请复制整个项目目录，包含 `seedream.project.json`、隐藏的 `.seedream` 和“原始图”。根目录清单本身不含全部素材。旧版链接 JSON 仍依赖原目录。关闭工作副本自动保存后，模型原件仍会占用磁盘空间。
-5. **平台与模型**　本次仅覆盖 Windows x64。macOS、Linux、远程工作区、真实模型的权限、计费、网络延迟和成图质量不在本次结论范围内。
+5. **平台与模型**　发布包携带 Windows x64 的 Sharp 运行依赖，并在本机完成解压启动探针；导出路径的 Windows / macOS 兼容性由源码分支与模拟测试覆盖，macOS 真机挂载未在本次实测。Linux、远程工作区、真实模型的权限、计费、网络延迟和成图质量不在本次结论范围内。
 6. **工作目录**　Agent 从位图 MCP 查询项目路径。此设置不会改变宿主终端的当前目录。多个窗口同时写同一项目的冲突处理尚未完成压力测试。
-7. **测试范围**　567 项断言属于位图服务及其业务流程。界面模拟、生图冒烟、模拟集成和额外探针分别记录。本报告仅覆盖 SeedreamKit，未测试其他插件提供的 CreativityKit 服务。
+7. **测试范围**　618 项断言属于位图服务及其业务流程。导出落盘与跨平台兜底、界面模拟、生图冒烟、模拟集成和额外探针分别记录。本报告仅覆盖 SeedreamKit，未测试其他插件提供的 CreativityKit 服务。

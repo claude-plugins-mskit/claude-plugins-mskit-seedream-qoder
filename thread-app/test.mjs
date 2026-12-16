@@ -249,7 +249,7 @@ try {
   assert(!names.includes("create_layer") || true, "图层增删走 add_layer / delete_layer 两个显式工具");
 
   // ---- 工具按场景分组 + describe 入口 ----
-  assert(tools.result.tools.length === 47, "工具总数 47（46 个能力 + describe 入口）");
+  assert(tools.result.tools.length === 51, "工具总数 51（50 个能力 + describe 入口）");
   assert(tools.result.tools.every((t) => typeof t._meta?.group === "string"), "每个工具都带场景分组");
   assert(tools.result.tools[0]?.name === "describe_bitmap_tools", "tools/list 按场景排序，入口在最前");
   const groupIds = [...new Set(tools.result.tools.map((t) => t._meta.group))];
@@ -262,9 +262,9 @@ try {
     assert(t?._meta?.ui?.visibility?.includes("model"), `写盘工具对 Agent 可见（提示词里会被调用）: ${n}`);
   }
   const describeAll = await call("describe_bitmap_tools", {});
-  assert(describeAll.total === 47 && describeAll.groups.length === 10, "describe 返回完整目录");
+  assert(describeAll.total === 51 && describeAll.groups.length === 10, "describe 返回完整目录");
   const agentTools=describeAll.groups.flatMap(g=>g.tools).filter(t=>t.visibleToModel).map(t=>t.name);
-  assert(agentTools.length===45 && !agentTools.includes("read_bitmap_chunk"),"Agent 可调用全部编辑工具，像素分块仅供面板");
+  assert(agentTools.length===49 && !agentTools.includes("read_bitmap_chunk"),"Agent 可调用全部编辑工具，像素分块仅供面板");
   const agentProbe=spawnSync(process.execPath,[process.env.BITMAP_TEST_ENTRY || join(HERE,"server.mjs")],{
     env,cwd:HERE,encoding:"utf8",timeout:10000,input:[
       {jsonrpc:"2.0",id:1,method:"initialize",params:{capabilities:{extensions:{"io.modelcontextprotocol/ui":{mimeTypes:["text/plain"]}}}}},
@@ -273,7 +273,7 @@ try {
   const plain=agentProbe.stdout.trim().split("\n").map(v=>JSON.parse(v)).find(v=>v.id===2);
   assert(JSON.stringify(plain.result.tools.map(t=>t.name))===JSON.stringify(agentTools),"不支持工作台页面的客户端也能发现全部 Agent 工具");
   const flat = describeAll.groups.flatMap((g) => g.tools.map((t) => t.name));
-  assert(flat.length === 47 && new Set(flat).size === 47, "每个工具只归入一个分组");
+  assert(flat.length === 51 && new Set(flat).size === 51, "每个工具只归入一个分组");
   assert(JSON.stringify(flat) === JSON.stringify(names), "tools/list 顺序与 describe 目录一致（入口 → 预览 → 生图 → 调整）");
   assert(describeAll.recipes.length >= 5 && describeAll.recipes.every((r) => r.steps.length >= 2), "describe 给出常见任务的调用链");
   const genGroup = describeAll.groups.find((g) => g.id === "generate");
@@ -313,18 +313,30 @@ try {
   for (const id of ["undo-edit", "redo-edit", "import-images", "export-images", "file-input"]) {
     assert(html.includes(`id="${id}"`), `HTML 含工具栏按钮: ${id}`);
   }
+  for (const id of ["library-open", "new-project", "folder-open"]) {
+    assert(html.includes(`id="${id}"`), `顶栏功能按钮: ${id}`);
+  }
+  assert(!html.includes('id="versions-open"') && !html.includes('id="manage-tabs"'), "顶栏已移除历史版本与标签页管理");
+  assert(html.includes("会话项目") && html.includes("新建项目") && html.includes("打开项目"), "顶栏只保留三个功能按钮");
+  assert(html.includes('id="vec-bar"') && html.includes("applyVecElementStyle"), "选中图形后可改填充 / 边框 / 透明度");
+  assert(html.includes("必须先把 base"), "重新进入图形工具时先合成底图，避免已有图形消失");
   assert(!html.includes('class="logo"') && !html.includes('class="brand"><span'), "左上角 Logo 图标已移除，仅保留文字");
   assert(html.includes("undo_bitmap_edit") && html.includes("redo_bitmap_edit") && html.includes("import_bitmap_images"), "JS 接入撤销/重做/导入工具");
   assert(html.includes("toBlob") && html.includes("createObjectURL"), "导出通过画布合成 PNG 下载");
+  assert(!html.includes("revokeObjectURL(url), 1000"), "导出下载不在 1 秒后撤销 blob URL（否则会得到 0 字节损坏文件）");
+  assert(html.includes("liveObjectUrls") && html.includes("pagehide"), "blob URL 在页面退出或长时间后才回收");
+  assert(html.includes("save_export_image") && html.includes("saveInHost") && html.includes("blobToDataUrl"), "图片导出通过本机服务保存");
+  assert(html.includes('request("ui/download-file"') && html.includes("saveViaHostDownload"), "项目备份保留宿主下载能力");
+  assert(!/if \(!saved\) \{\s*await downloadBlob\(blob, fileName\);/.test(html), "宿主导出失败不再回退 iframe 内 a[download]（避免 0 字节与工作台被跳走）");
   for (const id of ["export-mask", "export-format", "export-quality", "export-scale", "export-bg", "export-name", "export-confirm"]) {
     assert(html.includes(`id="${id}"`), `导出模态框含控件: ${id}`);
   }
   assert(html.includes('name="export-loc"') && html.includes("showSaveFilePicker") && html.includes("浏览器下载目录"), "导出可设置格式与存储位置（下载目录 / 选择位置）");
   assert(html.includes("image/jpeg") && html.includes("image/webp") && html.includes("export-quality"), "导出支持 PNG/JPEG/WebP 与质量设置");
-  for (const id of ["ci-w", "ci-h", "ci-color", "ci-bg", "ci-mode", "ci-zoom", "ci-tabs", "ci-layers", "apply-canvas", "sync-layers"]) {
+  for (const id of ["ci-w", "ci-h", "ci-color", "ci-bg", "ci-mode", "ci-zoom", "ci-tabs", "ci-layers"]) {
     assert(html.includes(`id="${id}"`), `画布信息含字段: ${id}`);
   }
-  assert(html.includes("画布信息") && html.includes("同步所有图层") && html.includes("颜色模式"), "画布信息卡片信息完整（可编辑宽高 + 颜色模式 + 背景 + 同步图层）");
+  assert(html.includes("画布信息") && html.includes("背景") && html.includes("颜色模式"), "画布信息卡片信息完整（可编辑宽高 + 颜色模式 + 背景）");
   for (const id of ["resize-canvas", "crop-tool", "merge-layers", "prompt", "send"]) {
     assert(html.includes(`id="${id}"`), `HTML 含画布控件/对话框: ${id}`);
   }
@@ -384,6 +396,25 @@ try {
   assert(html.includes('id="color-pop"') && html.includes('id="cp-native"') && html.includes('id="cp-hex"'), "前景与背景色可单独配置");
   assert(html.includes('id="paint-bar"') && html.includes('id="pb-bool"') && html.includes("减去"), "落笔工具条含布尔运算（合并/减去/交叉/异或）");
   assert(html.includes('id="pb-fill-on"') && html.includes('id="pb-stroke-on"') && html.includes('id="pb-stroke-w"'), "图形工具支持填充与边框及粗细");
+  // 填充/渐变工具作用于选中图形：切工具保留选中、填充只改元素、渐变写入图形 grad（而非整层元素）
+  const appSrc = readFileSync(join(HERE, "app.js"), "utf8");
+  assert(appSrc.includes('tool !== "pick" && tool !== "fill" && tool !== "gradient"'), "切到填充/渐变工具时保留图形选中");
+  assert(appSrc.includes("已用前景色填充图形") && appSrc.includes("delete hit.el.grad"), "填充工具把前景色写入选中图形并清掉它的渐变");
+  assert(appSrc.includes("hit.el.grad = {") && appSrc.includes("delete hit.el.fill"), "渐变工具把渐变写入选中图形（图形级 grad，非整层）");
+  assert(appSrc.includes("function gradSvgDefs(id, grad)"), "前端 SVG 序列化支持图形级渐变 defs");
+  // 多图形选择 + 布尔 + 变形 + 新形状工具
+  for (const kind of ["line", "triangle", "rect", "ellipse", "polygon"]) {
+    assert(html.includes(`data-shape="${kind}"`), `图形工具有 ${kind}`);
+  }
+  assert(html.includes('id="vec-bool-bar"') && ["union", "subtract", "intersect", "xor"].every((op) => html.includes(`data-vec-bool="${op}"`)), "多图形布尔工具条含四种运算");
+  assert(appSrc.includes("function vecBooleanCombine") && appSrc.includes("function shapeDragPoints"), "前端有布尔与 Shift 约束实现");
+  // 调整层：曲线工具与色阶工具
+  assert(appSrc.includes("function setupCurve(canvas)") && appSrc.includes("function drawCurve()"), "调整层含交互式曲线编辑器");
+  assert(appSrc.includes('["black","黑场",0,100,1,0') && appSrc.includes('["white","白场",0,100,1,100') && appSrc.includes('["gamma","中间调",20,300,5,100'), "调整层含色阶（黑场/白场/中间调）控件");
+  assert(html.includes("canvas.curve-editor") && html.includes(".curve-wrap"), "曲线画布样式已定义");
+  assert(appSrc.includes("e.evt?.shiftKey") && appSrc.includes("function selectVectorElement(layerIndex, elementId, additive"), "Shift 点选可多选图形");
+  assert(appSrc.includes("Konva.Transformer") && appSrc.includes("function drawVecVertices"), "选中图形有缩放/旋转控制点与顶点编辑");
+  assert(appSrc.includes("function finishPolygon") && appSrc.includes("addPolygonVertex(local)"), "多边形逐点点击并可按 Enter / 双击闭合");
   assert(html.includes('id="layer-add"') && html.includes('id="layer-dup"') && html.includes('id="layer-del"'), "图层面板有新建 / 复制 / 删除");
   assert(html.includes('id="pb-brush-size"') && html.includes('id="pb-tol"'), "画笔有大小、填充有容差");
   // 文字工具：字体库 + 完整文字属性 + 落笔路径
@@ -745,6 +776,16 @@ try {
   const resetFx = await call("reset_layer_effects", { index: 1 });
   assert(!resetFx.layers.find((l) => l.index === 1)?.adjustments, "reset_layer_effects 清除效果");
 
+  // ---- 导出落盘：宿主模式直接由服务端写进下载目录，同名自动避让 ----
+  const tinyPng = "data:image/png;base64," + png.toString("base64");
+  const savedExport = await call("save_export_image", { fileName: "导出测试", dataUrl: tinyPng });
+  assert(savedExport.saved === true && savedExport.bytes === png.length && existsSync(savedExport.filePath), "save_export_image 直接写入下载目录");
+  assert(savedExport.fileName === "导出测试.png" && readFileSync(savedExport.filePath).equals(png), "导出文件字节与 PNG 一致");
+  const savedAgain = await call("save_export_image", { fileName: "导出测试.png", dataUrl: tinyPng });
+  assert(savedAgain.fileName === "导出测试 (1).png" && savedAgain.filePath !== savedExport.filePath, "同名导出自动加序号避免覆盖");
+  const badExport = await req("tools/call", { name: "save_export_image", arguments: { fileName: "x.png", dataUrl: "data:text/plain;base64,aGVsbG8=" } });
+  assert(!!badExport.error, "save_export_image 拒绝非图片 data URL");
+
   // ---- 关闭标签页：归档不删文件，可 restore；其他标签页不受影响 ----
   const beforeClose = await call("get_bitmap_state");
   const closeTarget = beforeClose.documents.find((d) => d.kind === "single" && d.layerCount === 1);
@@ -841,6 +882,16 @@ try {
   assert(svgAfterMove.includes('fill="#00FF88"'), "移动不影响同层其他元素的修改");
   assert(svgAfterMove.includes("#0000FF"), "新增元素也在 SVG 里");
 
+  // 图形级渐变填充：渐变作用于单个图形（grad），而不是新增整层 gradient 元素
+  const gradPatch = await call("update_vector_element", { index: added.index, elementId: "e1", grad: { kind: "linear", x1: 0, y1: 0, x2: 100, y2: 60, from: "#FF0000", to: "#0000FF" } });
+  assert(gradPatch.vectorEdit?.updated?.elementId === "e1", "update_vector_element 接受 grad 字段");
+  const svgGrad = (await call("get_bitmap_state")).layers.find((l) => l.index === added.index)?.svg || "";
+  assert(svgGrad.includes("linearGradient") && svgGrad.includes('fill="url(#gf-e1)"'), "图形渐变序列化成 defs + url 填充");
+  assert(svgGrad.includes("#FF0000") && svgGrad.includes("#0000FF"), "渐变起止色写进 SVG stop");
+  assert(!svgGrad.includes("#0000FF\" stroke"), "渐变覆盖了原来的纯色 fill");
+  const afterClearGrad = await call("update_vector_element", { index: added.index, elementId: "e1", grad: {} });
+  assert(afterClearGrad.vectorEdit?.updated?.elementId === "e1", "传 {} 可以清除图形渐变");
+
   const delEl = await call("delete_vector_element", { index: added.index, elementId: "e0" });
   assert(delEl.vectorEdit?.removed?.elementId === "e0" && delEl.vectorEdit.elementCount === 1, "delete_vector_element 只删指定元素");
   const badEl = await req("tools/call", { name: "update_vector_element", arguments: { index: added.index, elementId: "e99", fill: "#123456" } });
@@ -853,6 +904,39 @@ try {
   assert(!!vecOnBitmap.error, "位图图层不能用矢量元素工具");
   const textAdd = await req("tools/call", { name: "add_vector_element", arguments: { index: added.index, element: { type: "text", x: 1, y: 1 } } });
   assert(!!textAdd.error, "add_vector_element 不收文字（要排版，回界面文字工具）");
+
+  // ---- 三角形 / 多边形 / 多图形布尔 / 批量变形 ----
+  const triAdd = await call("add_vector_element", { index: added.index, element: { type: "triangle", points: [[0, 0], [40, 0], [20, 30]], fill: "#FF8800" } });
+  assert(triAdd.vectorEdit?.added?.type === "polygon" && triAdd.vectorEdit.added.pointCount === 3, "triangle 落为 3 点 polygon 元素");
+  const polyAdd = await call("add_vector_element", { index: added.index, element: { type: "polygon", points: [[100, 100], [140, 100], [140, 140], [100, 140]], fill: "#0088FF" } });
+  const polyId = polyAdd.vectorEdit?.added?.elementId;
+  assert(polyId && polyAdd.vectorEdit.added.pointCount === 4, "add_vector_element 支持多边形");
+  const svgPoly = (await call("get_bitmap_state")).layers.find((l) => l.index === added.index)?.svg || "";
+  assert(svgPoly.includes('fill-rule="evenodd"') && svgPoly.includes("<path"), "多边形序列化成带 evenodd 的 path（支持洞）");
+
+  const rotRes = await call("update_vector_element", { index: added.index, elementId: polyId, rotation: 15 });
+  assert(rotRes.vectorEdit?.updated?.rotation === 15, "update_vector_element 支持绕中心旋转");
+  const svgRot = (await call("get_bitmap_state")).layers.find((l) => l.index === added.index)?.svg || "";
+  assert(/translate\(120 120\) rotate\(15\)/.test(svgRot), "旋转序列化成 translate-center rotate translate-center");
+
+  const transformed = await call("transform_vector_elements", { index: added.index, elementIds: [polyId], sx: 2, sy: 2, ox: 100, oy: 100, rotation: 10 });
+  assert(transformed.vectorEdit?.transformed?.length === 1, "transform_vector_elements 批量变形成功");
+  const afterTransform = (await call("list_vector_elements", { index: added.index })).vectorElements.elements.find((e) => e.elementId === polyId);
+  assert(afterTransform.bbox.width >= 70 && afterTransform.rotation === 25, "缩放 + 追加旋转都写到元素几何上");
+  const movedMany = await call("transform_vector_elements", { index: added.index, elementIds: [polyId], dx: 5, dy: -5 });
+  assert(!!movedMany.vectorEdit?.transformed, "transform_vector_elements 也支持纯平移");
+
+  const boolUnion = await call("boolean_vector_elements", { index: added.index, elementIds: [triAdd.vectorEdit.added.elementId, polyId], operation: "union" });
+  assert(boolUnion.vectorEdit?.added?.length === 2 && boolUnion.vectorEdit.added.every((a) => a.type === "polygon"), "布尔合并把两个不相交图形各产出一个多边形");
+  const boolCount = (await call("list_vector_elements", { index: added.index })).vectorElements.elementCount;
+  assert(boolCount === 3, "布尔后两个原图形被移除，只留 2 个结果 + 未参与的椭圆");
+  const svgBool = (await call("get_bitmap_state")).layers.find((l) => l.index === added.index)?.svg || "";
+  assert(svgBool.includes('fill-rule="evenodd"'), "布尔结果仍是可编辑矢量 polygon");
+  const boolBad = await req("tools/call", { name: "boolean_vector_elements", arguments: { index: added.index, elementIds: [boolUnion.vectorEdit.added[0].elementId], operation: "union" } });
+  assert(!!boolBad.error, "少于两个图形时布尔明确报错");
+
+  const delMany = await call("delete_vector_elements", { index: added.index, elementIds: [boolUnion.vectorEdit.added[0].elementId] });
+  assert(delMany.vectorEdit?.removed?.length === 1 && delMany.vectorEdit.elementCount === 2, "delete_vector_elements 批量删除成功（未选中的图形保留）");
 
   const refSvg = await call("get_bitmap_image", { documentId: added.documentId, mode: "layer", layerIndex: added.index });
   const refImg = refSvg.images?.[0];

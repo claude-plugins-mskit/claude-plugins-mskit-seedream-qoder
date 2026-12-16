@@ -2,9 +2,10 @@
 /**
  * 生成可直接放入 Qoder 测试的插件 ZIP（不依赖 zip / 7z）。
  * 用法：node scripts/package.mjs [--output <zip路径>]
- * 默认输出：releases/mskit-seedream-<version>.zip
+ * 默认输出：releases/mskit-seedream-<version>-universal.zip
  */
-import { existsSync, readdirSync, readFileSync, statSync, mkdirSync, writeFileSync } from "node:fs";
+import { prepareRuntime, targets } from "./runtime.mjs";
+import { readdirSync, readFileSync, statSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { deflateRawSync } from "node:zlib";
@@ -27,7 +28,7 @@ if (!plugin.hooks) {
   process.exit(1);
 }
 const folder = `mskit-seedream-${plugin.version}`;
-const output = resolve(root, outputIndex >= 0 ? args[outputIndex + 1] : `releases/${folder}.zip`);
+const output = resolve(root, outputIndex >= 0 ? args[outputIndex + 1] : `releases/${folder}-universal.zip`);
 
 // 只收集插件运行、开发与重新构建所需的目录。
 const includedRoots = [
@@ -36,9 +37,9 @@ const includedRoots = [
 ];
 const excludedDirs = new Set([
   ".git", ".workbuddy", "node_modules", "dist", "dist-modules", "build",
-  "lib", "libs", "vendor", ".venv", "venv", "__pycache__", "releases",
+  "lib", "libs", ".venv", "venv", "__pycache__", "releases",
 ]);
-const excludedFiles = new Set(["preview.html", ".DS_Store", "Thumbs.db"]);
+const excludedFiles = new Set([".DS_Store", "Thumbs.db", ".npmrc"]);
 
 function excludedFile(name) {
   return excludedFiles.has(name) || /\.(log|zip|pyc|pyo|swp|swo)$/i.test(name)
@@ -65,23 +66,29 @@ const files = includedRoots.flatMap((name) => {
   }
 }).sort();
 
-for (const required of ["scripts/mskit-mcp-seedream.js", "scripts/mskit-seedream-bitmap.js"]) {
+for (const required of ["scripts/mskit-mcp-seedream.js", "scripts/mskit-seedream-bitmap.js", "thread-app/vendor/konva.min.js", "thread-app/preview.html", ".mcp.json", ".claude-plugin/plugin.json"]) {
   if (!files.includes(join(root, required))) {
     console.error(`缺少构建产物 ${required}，请先在 node-server 和 thread-app 中分别执行 npm run build。`);
     process.exit(1);
   }
 }
 
-// Sharp uses native libraries. Ship the build host's runtime and its JS dependencies.
-const native = process.platform + "-" + process.arch;
+// All platforms share the JS code. Keep each native module under its own npm package name.
 const modules = join(root, "node-server", "node_modules");
-for (const dep of ["sharp", "semver", "detect-libc", "@img/colour", "@img/sharp-" + native, "@img/sharp-libvips-" + native]) {
-  const dir = join(modules, dep);
-  if (dep.includes("libvips") && !existsSync(dir)) continue;
-  // Include lib/ (JS, DLL and .node) which the normal source walker excludes.
-  files.push(...walk(dir, [], true));
+for (const dep of ["sharp", "semver", "detect-libc", "@img/colour", "dotenv"]) {
+  files.push(...walk(join(modules, dep), [], true));
 }
-console.log("Sharp runtime: " + native);
+const runtime = await prepareRuntime(root);
+const paths = new Map();
+for (const dep of runtime.names) {
+  const nativeFiles = walk(join(runtime.dest, dep), [], true);
+  if (!nativeFiles.some(f => /\.(node|dll|dylib|so(\.\d+)*)$/.test(f))) throw Error("缺少运行库 " + dep);
+  for (const file of nativeFiles) {
+    paths.set(file, join("node-server", "node_modules", relative(runtime.dest, file)));
+    files.push(file);
+  }
+}
+console.log("Sharp runtimes: " + targets.join(", "));
 
 const crcTable = new Uint32Array(256);
 for (let n = 0; n < 256; n++) {
@@ -125,7 +132,7 @@ for (const file of files) {
   const crc = crc32(data);
   const stat = statSync(file);
   const date = dosDateTime(stat.mtime);
-  const name = Buffer.from(`${folder}/${relative(root, file).split(sep).join("/")}`, "utf8");
+  const name = Buffer.from(`${folder}/${(paths.get(file) ?? relative(root, file)).split(sep).join("/")}`, "utf8");
   const local = Buffer.concat([header({ name, crc, size: data.length, compressedSize: compressed.length, offset, date }), name, compressed]);
   locals.push(local);
 
@@ -165,4 +172,4 @@ mkdirSync(dirname(output), { recursive: true });
 writeFileSync(output, Buffer.concat([...locals, centralBuffer, end]));
 console.log(`已生成：${output}`);
 console.log(`文件数：${files.length}；压缩包：${(statSync(output).size / 1024).toFixed(1)} KB；源文件：${(totalSize / 1024).toFixed(1)} KB`);
-console.log("仅含 Sharp 运行依赖，未包含其他 node_modules、dist、dist-modules、vendor、.git、.workbuddy、预览页与 ZIP 包。");
+console.log("含跨平台 Sharp 运行库、完整源码、Konva、独立预览页与两个 MCP 服务。");

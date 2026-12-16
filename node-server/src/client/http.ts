@@ -40,6 +40,17 @@ function extractMessage(value: unknown, limit = 500): string {
   return text.length > limit ? text.slice(0, limit) + "…" : text;
 }
 
+function responseError(endpoint: string, status: number, body: string): SeedreamAPIError {
+  // 保留方舟的错误码，避免把内容审核拒绝误判为权限或网络问题。
+  let code: string | undefined;
+  try {
+    const parsed = JSON.parse(body);
+    const value = parsed?.error?.code ?? parsed?.code;
+    if (typeof value === "string") code = value;
+  } catch { /* 非 JSON 由原有文本逻辑处理 */ }
+  return new SeedreamAPIError(`${endpoint} API 调用失败（HTTP ${status}）: ${extractMessage(body)}`, { statusCode:status, code });
+}
+
 export class SeedreamClient {
   readonly config: SeedreamConfig;
 
@@ -76,7 +87,8 @@ export class SeedreamClient {
     let status = typeof payload.status === "string" ? payload.status : null;
     const topError = payload.error && typeof payload.error === "object" && !Array.isArray(payload.error)
       ? (payload.error as Record<string, unknown>)
-      : null;
+      : typeof payload.error === "string" && payload.error ? {message:payload.error}
+      : /blocked|sensitive|moderation|filtered|safety/i.test(String(payload.finish_reason || status || "")) ? {code:"content_filter",message:"内容审核未通过"} : null;
     const hasValidImage = data.some((item) => {
       if (!item || typeof item !== "object") return false;
       const obj = item as Record<string, unknown>;
@@ -138,16 +150,12 @@ export class SeedreamClient {
             continue;
           }
           const errBody = await response.text().catch(() => "");
-          throw new SeedreamAPIError(`${endpoint} API 调用失败（HTTP ${response.status}）: ${extractMessage(errBody)}`, {
-            statusCode: response.status,
-          });
+          throw responseError(endpoint, response.status, errBody);
         }
 
         if (!response.ok) {
           const errBody = await response.text().catch(() => "");
-          throw new SeedreamAPIError(`${endpoint} API 调用失败（HTTP ${response.status}）: ${extractMessage(errBody)}`, {
-            statusCode: response.status,
-          });
+          throw responseError(endpoint, response.status, errBody);
         }
 
         if (stream || (response.headers.get("content-type") || "").includes("text/event-stream")) {
@@ -180,7 +188,7 @@ export class SeedreamClient {
 
   /** 解析 SSE 流：累积 data 事件，取最后一个含 data 或完整结果的事件。 */
   private async parseSse(response: Response, endpoint: string): Promise<ApiResult> {
-    if (!response.body) throw new SeedreamAPIError(`${endpoint} 流式响应无内容`);
+    if (!response.body) throw new SeedreamAPIError(`${endpoint} 流式响应无内容`, {code:"empty_stream"});
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";

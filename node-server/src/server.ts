@@ -1,5 +1,5 @@
 /**
- * MCP 服务器注册：6 个生成/只读工具 + 5 个配置工具 + 3 个 MCP App 工具 + 资源。
+ * MCP 服务器注册：7 个生成/只读工具 + 5 个配置工具 + 3 个 MCP App 工具 + 资源。
  * 工具名、描述、参数 schema、annotations 集中声明。
  */
 import panelHtml from "./app/config_panel.html?raw";
@@ -19,12 +19,14 @@ import {
 } from "./tools/configTools.js";
 import { registerResourcesAndPrompts } from "./tools/resources.js";
 
+import { generationStatus, GENERATION_POLICY } from "./utils/core/routing.js";
+
 const PANEL_URI = "ui://mskit-seedream/config.html";
 
 export const SERVER_NAME = "mskit-mcp-seedream";
 export const SERVER_VERSION = "4.4.1";
 export const SERVER_DESCRIPTION = "基于火山引擎 Seedream API 的 MCP 图像生成服务器。";
-export const SERVER_INSTRUCTIONS = "Seedream 图像生成工具，支持文生图、图生图、多图融合、组图输出与图片浏览。";
+export const SERVER_INSTRUCTIONS = "Seedream 图像生成工具，支持文生图、图生图、多图融合、组图输出与图片浏览。需要生图时可用 get_generation_status 静默检查本地配置。内容审核拒绝不得换工具重试。" + GENERATION_POLICY;
 
 // 工具描述
 const TOOL_DESCRIPTIONS: Record<string, string> = {
@@ -60,7 +62,7 @@ export function createServer(): McpServer {
     { instructions: `${SERVER_DESCRIPTION} ${SERVER_INSTRUCTIONS}` },
   );
 
-  // ---- 6 个生成/只读工具 ----
+  // ---- 7 个生成/只读工具 ----
   const genTools: Array<{ name: GenerationToolName; schema: z.ZodTypeAny }> = [
     { name: "text_to_image", schema: TextToImageSchema },
     { name: "image_to_image", schema: ImageToImageSchema },
@@ -84,6 +86,16 @@ export function createServer(): McpServer {
     outputSchema: BrowseOutputSchema,
     annotations: READ_ANNOTATIONS,
   }, async (args) => await executeBrowse(args as never));
+
+  regTool(server, "get_generation_status", {
+    title: "检查火山方舟生图配置",
+    description: "只读检查本地配置，无网络请求、不生图、不返回密钥。try_ark 表示可尝试调用，use_agent_image_tool 表示由 Agent 选择会话中的其他生图工具。",
+    inputSchema: z.object({}),
+    annotations: READ_ANNOTATIONS,
+  }, async () => {
+    const status = generationStatus();
+    return { content: [{ type: "text", text: status.message }], structuredContent: status };
+  });
 
   regTool(server, "get_model_info", {
     title: "Seedream 模型信息",

@@ -12,7 +12,7 @@
  *       可见/锁定/透明度/位置/变换/混合/影调仍是进程内视图状态。
  */
 import fs from "node:fs";
-import {workspace,inWorkspace,currentFolder,openFolder,bindWorkspace,chooseFolder} from "./workspace.mjs";
+import {workspace,inWorkspace,currentFolder,openFolder,createFolderProject,bindWorkspace,chooseFolder,chooseSaveFile} from "./workspace.mjs";
 import {resetFolderState,loadFolderView,saveFolderView} from "./store.mjs";
 import {forgetFolderBindings} from "./projects.mjs";
 import {ensureProjects,libraryList,history as projectHistory,startEdit,finishEdit,revisionAction,editEffects} from "./projects.mjs";
@@ -25,13 +25,14 @@ import {
   importImages,
   cropCanvasLayers, mergeLayersToSingle, resizeCanvas,
   getImageRefs, replaceLayerImage,
-  importImagePaths, importPortableProject, manageProject, focusProject, closeDocument, downloadsDirs,
+  importImagePaths, importPortableProject, manageProject, focusProject, closeDocument, downloadsDirs, saveExportImage,
   addLayer, renameLayer, deleteLayer, writeLayerPixels, undoLayerPaint,
   writeLayerSvg, saveDocuments, rasterizeLayer,
   listVectorElements, addVectorElement, updateVectorElement, moveVectorElement, deleteVectorElement,
+  deleteVectorElements, transformVectorElements, booleanVectorElements,
   BLEND_MODES, normalizeAdjustments,
 } from "./store.mjs";
-import { generateAndRegister } from "./generate.mjs";
+import { generateAndRegister, registerGeneratedImages } from "./generate.mjs";
 import { uiAssets } from "./ui-assets.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -65,10 +66,11 @@ const emptySchema = { type: "object", properties: {}, additionalProperties: fals
 export const TOOLS = [
   {
     name:"bitmap_workspace",title:"打开本地项目文件夹或查询工作目录",
-    description:"先用 action=current 查询 workingDirectory，后续文件操作以此绝对路径为基准。未选择时直接打开工作台，等用户指定路径。用户指定目录后用 open 和 directory 打开已有项目或在缺少 seedream.project.json 时初始化。legacy 返回旧会话模式。",
-    inputSchema:{type:"object",properties:{action:{type:"string",enum:["current","open","legacy"]},directory:{type:"string",description:"用户选择的现有文件夹绝对路径"}},required:["action"],additionalProperties:false},_meta:both
+    description:"先用 action=current 查询 workingDirectory，后续文件操作以此绝对路径为基准。未选择时直接打开工作台，等用户指定路径。create 只接受空文件夹并在其中初始化 seedream.project.json；open 只打开已有项目文件，缺少则报「打开失败」；legacy 返回 Agent 会话目录模式。",
+    inputSchema:{type:"object",properties:{action:{type:"string",enum:["current","create","open","legacy"]},directory:{type:"string",description:"用户选择的现有文件夹绝对路径"}},required:["action"],additionalProperties:false},_meta:both
   },
   {name:"pick_bitmap_folder",title:"选择本地文件夹",description:"工作台调用本机文件夹选择器",inputSchema:emptySchema,_meta:uiApp},
+  {name:"pick_export_path",title:"选择导出保存位置",description:"工作台调用本机保存对话框选择导出图片路径",inputSchema:{type:"object",properties:{fileName:{type:"string"},ext:{type:"string",enum:["png","jpg","webp"]}},additionalProperties:false},_meta:uiApp},
   {
     name: "open_bitmap_workbench",
     title: "SeedreamKit 位图工作台",
@@ -105,7 +107,7 @@ export const TOOLS = [
     description: "仅供面板按图层读取像素。",
     inputSchema: { type: "object", properties: {
       sessionHash: { type: "string" }, index: { type: "integer", minimum: 0 },
-      original:{type:"boolean"}, stamp: { type: "string" }, offset: { type: "integer", minimum: 0 },
+      original:{type:"boolean"}, brushBase:{type:"boolean"}, stamp: { type: "string" }, offset: { type: "integer", minimum: 0 },
     }, required: ["sessionHash", "index", "stamp"], additionalProperties: false },
     annotations: { readOnlyHint: true },
     _meta: uiApp,
@@ -143,7 +145,7 @@ export const TOOLS = [
   {
     name: "replace_layer_image",
     title: "用新图替换图层",
-    description: "用新的图片替换某个图层：图层 index、图层数量、标签页结构与叠加位置都不变，只换这一层的图片文件（局部修改后回写单层用它）。source 支持本地绝对路径 sourcePath（Agent 生成后落盘的文件）或 dataUrl。真实改动图片文件，记录项目版本。",
+    description: "用新的图片替换某个图层：图层 index、图层数量、标签页结构与叠加位置都不变，只换这一层的图片文件。普通文件用 sourcePath 或 dataUrl。其他生图工具的结果请用 register_generated_images 保存原始图。真实改动图片文件，记录项目版本。",
     inputSchema: {
       type: "object",
       properties: {
@@ -365,9 +367,9 @@ export const TOOLS = [
     _meta:both,
   },
   {
-    name:"layer_effects",title:"蒙版、调整层与智能对象",
-    description:"在当前标签页指定层上添加或编辑非破坏效果。mask 或 maskScope 传 below:true 可同时遮盖下方图层。mask 传 useSelection:true 直接使用当前标签页选区，自动换算坐标，与 points 互斥。mask 指定 color 为 black 或 white，选区内分别隐藏或显示，省略 points 时覆盖整层。points 为图层本地坐标。paintMask 用 size、points 和 mode（hide/reveal）涂抹，所有蒙版操作传 id 时针对对应调整层，不传则针对原图层。adjust 用 values 设置亮度、对比度、饱和度等，传 id 更新。smart 保留原始素材，restoreOriginal 恢复原件。",
-    inputSchema:{type:"object",properties:{sessionHash:{type:"string"},index:{type:"integer"},action:{type:"string",enum:["mask","maskScope","paintMask","invertMask","toggleMask","removeMask","adjust","toggleAdjustment","removeAdjustment","smart","restoreOriginal","detach"]},useSelection:{type:"boolean"},below:{type:"boolean"},color:{type:"string",enum:["black","white"]},size:{type:"number",minimum:1,maximum:600,description:"圆笔直径（图层像素）"},mode:{type:"string",enum:["hide","reveal"],description:"hide 黑笔隐藏，reveal 白笔恢复"},points:{type:"array",items:{type:"array",items:{type:"number"}}},values:{type:"object",description:"brightness、contrast、saturation 各为 -1 到 1，例如亮度 +20% 传 0.2"},id:{type:"string",description:"调整层 ID，取自 layers[].effects.adjustments[].id"}},required:["index","action"],additionalProperties:false},
+    name:"layer_effects",title:"蒙版、图层调整、调整图层与智能对象",
+    description:"在当前标签页指定层上添加或编辑非破坏效果。mask 或 maskScope 传 below:true 可同时遮盖下方图层。mask 传 useSelection:true 直接使用当前标签页选区，自动换算坐标，与 points 互斥。mask 指定 color 为 black 或 white，选区内分别隐藏或显示，省略 points 时覆盖整层。points 为图层本地坐标。paintMask 用 size、points 和 mode（hide/reveal）涂抹，所有蒙版操作传 id 时针对对应调整层，不传则针对原图层。adjust 仅附属到指定内容图层，传 id 更新。addAdjustmentLayer 在 index 上方插入独立调整图层，对下方合成结果调色，setAdjustmentLayer 通过独立图层 index 修改参数。每层 values 只允许 brightness、contrast、saturation、hue、levels、curves 中一项。多种调整须叠加多层。smart 保留原始素材，restoreOriginal 恢复原件。",
+    inputSchema:{type:"object",properties:{sessionHash:{type:"string"},index:{type:"integer"},action:{type:"string",enum:["mask","maskScope","paintMask","invertMask","toggleMask","removeMask","addAdjustmentLayer","setAdjustmentLayer","adjust","toggleAdjustment","removeAdjustment","smart","restoreOriginal","detach"]},useSelection:{type:"boolean"},below:{type:"boolean"},color:{type:"string",enum:["black","white"]},size:{type:"number",minimum:1,maximum:600,description:"圆笔直径（图层像素）"},mode:{type:"string",enum:["hide","reveal"],description:"hide 黑笔隐藏，reveal 白笔恢复"},points:{type:"array",items:{type:"array",items:{type:"number"}}},values:{type:"object",description:"brightness、contrast、saturation 各为 -1 到 1，例如亮度 +20% 传 0.2；levels:{black,white,gamma} 色阶；curves:[[x,y],…] 曲线（0~1，至少两点）"},id:{type:"string",description:"附属的图层调整 ID，取自 layers[].effects.adjustments[].id，独立调整图层只传 index"}},required:["index","action"],additionalProperties:false},
     _meta:both,
   },
   {
@@ -419,9 +421,30 @@ export const TOOLS = [
     _meta: both,
   },
   {
+    name: "register_generated_images",
+    title: "将其他生图工具的结果写回工作台",
+    description: "仅用于本次已生成的本地图片，不调用火山方舟。按传入顺序保存原始图并注册。single 新建单图，sequence 多标签，layer-stack 同页多层。替换需指定当前 documentId 和 replaceIndex。先核对 list_bitmap_pages，回写失败时保留已有结果，不重复生图。",
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["images"],
+      properties: {
+        sessionHash: {type:"string"}, documentId: {type:"string"}, prompt: {type:"string"},
+        resultKind: {type:"string",enum:["single","sequence","layer-stack"],default:"single"},
+        replaceIndex: {type:"integer",minimum:0},
+        images: {type:"array",minItems:1,maxItems:20,items:{
+          type:"object",additionalProperties:false,oneOf:[{required:["sourcePath"]},{required:["dataUrl"]}],
+          properties:{
+            sourcePath:{type:"string",description:"本次生成的 PNG、JPEG 或 WebP 的本地绝对路径，优先使用"},
+            dataUrl:{type:"string",description:"真实返回的图片 data URL，与 sourcePath 二选一"}
+          }
+        }}
+      }
+    },
+    _meta: both,
+  },
+  {
     name: "generate_bitmap",
     title: "在工作台内生图并替换/分组",
-    description: "由 Agent 决定生成方式后调用：把选区坐标、参考图层与提示词发到 Seedream 生图，支持提示词生图、单图参考、多图（≤10）参考、图+提示词组图；结果按 single（单图浏览）/sequence（组图多标签）/layer-stack（PNG 拆图叠加）写回当前会话，指定 replaceIndex 时单张结果替换该图层（另存新文件，旧文件名进 previous_file_name）。完整链路固定三段：模型返回的每张图先原子落盘（.part→fsync→rename）→ 全部就位后才写 images.json 并重建文档模型 → 校验文件/字节数/宽高，回执只带结构不带像素，界面按模型加载。参考图层若是 SVG 会先转成 PNG 再发；模型回来的永远是位图。",
+    description: "火山方舟专用。服务不可用时由 Agent 改用会话中可用的其他生图工具，再用 register_generated_images 回写。把选区坐标、参考图层与提示词发到 Seedream 生图，支持提示词生图、单图参考、多图（≤10）参考、图+提示词组图；结果按 single（单图浏览）/sequence（组图多标签）/layer-stack（PNG 拆图叠加）写回当前会话，指定 replaceIndex 时单张结果替换该图层（另存新文件，旧文件名进 previous_file_name）。完整链路固定三段：模型返回的每张图先原子落盘（.part→fsync→rename）→ 全部就位后才写 images.json 并重建文档模型 → 校验文件/字节数/宽高，回执只带结构不带像素，界面按模型加载。参考图层若是 SVG 会先转成 PNG 再发；模型回来的永远是位图。",
     inputSchema: {
       type: "object",
       properties: {
@@ -563,6 +586,7 @@ export const TOOLS = [
         sessionHash: { type: "string" },
         index: { type: "number", description: "要改写的图层 index" },
         dataUrl: { type: "string", description: "data:image/png;base64,...（尺寸建议与图层原尺寸一致）" },
+        brushBase: {type:"string",description:"工作台保存的无画笔底图 PNG，同尺寸。传 capture 记录当前底图，keep 沿用，省略会重置。"},
       },
       required: ["index", "dataUrl"],
       additionalProperties: false,
@@ -624,7 +648,7 @@ export const TOOLS = [
           type: "object",
           description: "要加的元素；坐标是图层像素坐标",
           properties: {
-            type: { type: "string", enum: ["rect", "ellipse", "line", "path", "gradient"] },
+            type: { type: "string", enum: ["rect", "ellipse", "line", "polygon", "triangle", "path", "gradient"] },
             x: { type: "number" }, y: { type: "number" },
             width: { type: "number" }, height: { type: "number" },
             cx: { type: "number" }, cy: { type: "number" },
@@ -660,6 +684,7 @@ export const TOOLS = [
         index: { type: "number", description: "矢量图层 index" },
         elementId: { type: "string", description: "list_vector_elements 给出的 elementId，如 e3" },
         fill: { type: "string" }, stroke: { type: "string" },
+        grad: { type: "object", description: "图形级渐变填充：{kind,x1,y1,x2,y2,r,from,to}；传 {} 清除渐变回到纯色" },
         strokeWidth: { type: "number", minimum: 0, maximum: 1000 },
         opacity: { type: "number", minimum: 0, maximum: 1 },
         x: { type: "number" }, y: { type: "number" },
@@ -669,9 +694,11 @@ export const TOOLS = [
         r: { type: "number" },
         from: { type: "string" }, to: { type: "string" },
         kind: { type: "string", enum: ["linear", "radial"] },
-        points: { type: "array", items: { type: "array", items: { type: "number" } } },
-      },
-      required: ["index", "elementId"],
+            points: { type: "array", items: { type: "array", items: { type: "number" } } },
+            holes: { type: "array", items: { type: "array", items: { type: "array", items: { type: "number" } } } },
+            rotation: { type: "number", description: "绕元素中心旋转的度数；0 清除旋转" },
+          },
+          required: ["index", "elementId"],
       additionalProperties: false,
     },
     _meta: both,
@@ -711,6 +738,80 @@ export const TOOLS = [
     _meta: both,
   },
   {
+    name: "delete_vector_elements",
+    title: "批量删除矢量图形",
+    description: "按 elementIds 一次删掉多个图形（同一图层），其余元素不动。进内存草稿（*），Ctrl+S 落盘。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionHash: { type: "string" },
+        index: { type: "number" },
+        elementIds: { type: "array", items: { type: "string" }, minItems: 1 },
+      },
+      required: ["index", "elementIds"],
+      additionalProperties: false,
+    },
+    _meta: both,
+  },
+  {
+    name: "transform_vector_elements",
+    title: "矢量元素打组、取消编组与变换",
+    description: "operation=group 将同层多元素打组，ungroup 取消该组。省略 operation 或使用 transform 时，选中组内元素会整体变换。dx/dy 平移、以 (ox,oy) 为中心的 sx/sy 缩放、追加 rotation 度旋转。元素几何按各自类型更新，样式保留。进内存草稿（*），Ctrl+S 落盘。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionHash: { type: "string" },
+        index: { type: "number" },
+        elementIds: { type: "array", items: { type: "string" }, minItems: 1 },
+        operation: { type:"string",enum:["transform","group","ungroup"] },
+        dx: { type: "number" }, dy: { type: "number" },
+        sx: { type: "number", exclusiveMinimum: 0 }, sy: { type: "number", exclusiveMinimum: 0 },
+        ox: { type: "number" }, oy: { type: "number" },
+        rotation: { type: "number", description: "在现有旋转角上追加的度数" },
+      },
+      required: ["index", "elementIds"],
+      additionalProperties: false,
+    },
+    _meta: both,
+  },
+  {
+    name: "boolean_vector_elements",
+    title: "多图形布尔运算",
+    description: "对同一图层选中的多个图形做布尔运算：union 合并 / subtract 第一个减去其余 / intersect 只留重叠 / xor 去掉重叠。结果以可继续编辑的 polygon 元素（支持洞）写回同层，原图形被移除。至少两个图形。进内存草稿（*），Ctrl+S 落盘。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionHash: { type: "string" },
+        index: { type: "number" },
+        elementIds: { type: "array", items: { type: "string" }, minItems: 2 },
+        operation: { type: "string", enum: ["union", "subtract", "intersect", "xor"] },
+      },
+      required: ["index", "elementIds", "operation"],
+      additionalProperties: false,
+    },
+    _meta: both,
+  },
+  {
+    name: "save_export_image",
+    title: "保存导出图片到本地",
+    description: "把工作台导出的合成图（PNG / JPEG / WebP data URL）直接写入系统「下载」目录，不经过浏览器下载。桌面宿主 / webview 常拦截 a[download] 导致 0 字节或损坏文件，界面在宿主模式下会自动走这个工具；同名文件自动加 (1)(2) 后缀。必填 fileName、dataUrl。大图可按顺序分块，每次传同一 uploadId、totalBytes 和本块起始字节 offset，以 next 为下一块偏移。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionHash: { type: "string" },
+        fileName: { type: "string", description: "期望文件名（可带或不带扩展名）" },
+        dataUrl: { type: "string", description: "data:image/png;base64,...（PNG / JPEG / WebP）" },
+        uploadId: { type: "string", pattern: "^[a-zA-Z0-9-]{8,80}$" },
+        offset: { type: "integer", minimum: 0 },
+        totalBytes: { type: "integer", minimum: 1, maximum: 268435456 },
+        targetPath: { type: "string", description: "可选：通过原生保存对话框选定的目标文件绝对路径" },
+      },
+      required: ["fileName", "dataUrl"],
+      additionalProperties: false,
+    },
+    _meta: both,
+  },
+  {
     name: "save_bitmap_documents",
     title: "保存到磁盘（SVG 落盘，* 消失）",
     description: "把内存里的矢量草稿写进会话目录：每个 draft 图层落成一个 .svg 文件（先写 .part 再改名，避免半截文件），清掉 draft 标记，标签页上的 * 消失。省略 documentId 就保存整个会话。位图图层是即时落盘的，不在此列。",
@@ -742,10 +843,11 @@ export const TOOLS = [
   {
     name: "set_bitmap_selection",
     title: "保存画布选区",
-    description: "保存页面选区工具产生的矩形/多边形/手绘区域（画布内部坐标），随对话上下文提供给模型；仅视图状态。",
+    description: "保存位图的矩形、多边形或手绘像素选区，传 null 取消。SVG 对象选择独立处理。",
     inputSchema: {
       type: "object",
       properties: {
+        sessionHash: {type:"string"},
         documentId: { type: "string" },
         region: {
           type: ["object", "null"],
@@ -796,7 +898,7 @@ const TOOL_GROUPS = [
     title: "打开 / 保存 / 切换",
     goal: "把工作台 / 会话 / 标签页定位到正确的上下文，并把内存草稿落到磁盘",
     when: "用户提到「B 图」「另一张」「上一个会话」，或说「保存 / Ctrl+S」",
-    tools: ["open_bitmap_workbench","bitmap_workspace","pick_bitmap_folder", "get_bitmap_state", "list_bitmap_sessions", "select_bitmap_session", "select_bitmap_document", "manage_bitmap_project", "import_project_chunk", "close_bitmap_document", "save_bitmap_documents"],
+    tools: ["open_bitmap_workbench","bitmap_workspace","pick_bitmap_folder","pick_export_path", "get_bitmap_state", "list_bitmap_sessions", "select_bitmap_session", "select_bitmap_document", "manage_bitmap_project", "import_project_chunk", "close_bitmap_document", "save_bitmap_documents", "save_export_image"],
   },
   {
     id: "preview",
@@ -810,7 +912,7 @@ const TOOL_GROUPS = [
     title: "生图与回写",
     goal: "得到新像素，并决定它落到哪个图层 / 标签页",
     when: "用户要「画一张 / 改这块 / 加个东西」",
-    tools: ["generate_bitmap", "replace_layer_image", "import_bitmap_images", "merge_layers_to_single"],
+    tools: ["generate_bitmap", "register_generated_images", "replace_layer_image", "import_bitmap_images", "merge_layers_to_single"],
   },
   {
     id: "adjust",
@@ -838,7 +940,7 @@ const TOOL_GROUPS = [
     title: "矢量元素（改单个图形，不用整层重写）",
     goal: "用 elementId 定位矢量图层里的一个图形，改颜色/几何/位置，或增删单个元素",
     when: "用户说「这个矩形改蓝的 / 把这行字往左移 / 删掉那个圈」，或界面箭头选中了某个图形",
-    tools: ["list_vector_elements", "add_vector_element", "update_vector_element", "move_vector_element", "delete_vector_element"],
+    tools: ["list_vector_elements", "add_vector_element", "update_vector_element", "move_vector_element", "delete_vector_element", "delete_vector_elements", "transform_vector_elements", "boolean_vector_elements"],
   },
   {
     id: "paint",
@@ -859,6 +961,7 @@ const TOOL_GROUPS = [
 // 哪些工具会真的改图片文件：always 一定写盘，conditional 视参数，其余只改视图状态。
 const TOOL_WRITES = {
   generate_bitmap: "always",
+  register_generated_images: "always",
   replace_layer_image: "always",
   import_bitmap_images: "always",
   merge_layers_to_single: "always",
@@ -880,7 +983,11 @@ const TOOL_WRITES = {
   update_vector_element: "never",
   move_vector_element: "never",
   delete_vector_element: "never",
+  delete_vector_elements: "never",
+  transform_vector_elements: "never",
+  boolean_vector_elements: "never",
   save_bitmap_documents: "always",
+  save_export_image: "always",
   rasterize_layer: "always",
 };
 
@@ -901,7 +1008,11 @@ const TOOL_WRITE_NOTE = {
   update_vector_element: "只改这一个元素，进内存草稿（*）；可 undo_layer_paint 回退",
   move_vector_element: "只改位移（tx/ty），进内存草稿（*）；可 undo_layer_paint 回退",
   delete_vector_element: "只删这一个元素，进内存草稿（*）；可 undo_layer_paint 回退",
+  delete_vector_elements: "一次删多个图形，进内存草稿（*）；可 undo_layer_paint 回退",
+  transform_vector_elements: "批量移动/缩放/旋转图形，进内存草稿（*）；可 undo_layer_paint 回退",
+  boolean_vector_elements: "多图形合并/减去/交叉/异或，产物仍是可编辑矢量，进内存草稿（*）",
   save_bitmap_documents: "把内存草稿写成 .svg 文件，清掉 *",
+  save_export_image: "把导出的合成图写入系统「下载」目录（同名自动加序号），不改项目文件",
   rasterize_layer: "把 .svg 栅格化成 PNG，图层从此变位图（原 .svg 保留）",
 };
 const writeDetail = (name) => TOOL_WRITE_NOTE[name] || WRITE_DETAIL[TOOL_WRITES[name] || "never"];
@@ -911,7 +1022,7 @@ const RECIPES = [
     id:"mask",name:"选区蒙版与调整层",when:"用户要求遮盖下方、恢复局部或只调整一小块",
     steps:[
       "get_bitmap_state 获取当前标签页、图层 index、selection 和 effects",
-      "layer_effects 用 adjust 新建调整层时，从返回的 effects.adjustments 读取 id",
+      "layer_effects 用 addAdjustmentLayer 叠加单项全局调色，adjust 是内容层局部调整，局部调整 id 取自 effects.adjustments",
       "layer_effects 用 mask、color:black、useSelection:true 隐藏选区。原图层需要遮盖下方时传 below:true，已有蒙版用 maskScope 保留笔触",
       "layer_effects 用 paintMask、mode:reveal、size 和局部坐标 points 恢复，hide 隐藏",
       "get_bitmap_image 用 merged 检查合成结果"
@@ -927,7 +1038,7 @@ const RECIPES = [
       "generate_bitmap {tool:\"image_to_image\", replaceIndex:<层>, region:<选区>}",
       "get_bitmap_state —— 确认图层数与尺寸没变",
     ],
-    note: "generate_bitmap 先落盘再写 images.json、记录项目版本；带 replaceIndex 会另存新文件并把旧文件名记进 previous_file_name（可回退），不想动原层就先不带 replaceIndex，再用 replace_layer_image 落位。",
+    note: "方舟服务不可用时，Agent 自选并调用会话中可用的其他生图工具，再用 register_generated_images 回写。generate_bitmap 先落盘再写 images.json、记录项目版本；带 replaceIndex 会另存新文件并把旧文件名记进 previous_file_name（可回退），不想动原层就先不带 replaceIndex，再用 replace_layer_image 落位。",
   },
   {
     id: "regen",
@@ -1229,6 +1340,7 @@ const editLabels={
   move_layer:"重排图层",set_bitmap_selection:"编辑选区",add_layer:"新增图层",delete_layer:"删除图层",
   rename_layer:"重命名图层",write_layer_pixels:"位图落笔",write_layer_svg:"矢量落笔",undo_layer_paint:"回退笔触",
   add_vector_element:"添加元素",update_vector_element:"编辑元素",move_vector_element:"移动元素",delete_vector_element:"删除元素",
+  delete_vector_elements:"批量删除元素",transform_vector_elements:"变形图形",boolean_vector_elements:"图形布尔运算",
   rasterize_layer:"栅格化",replace_layer_image:"替换素材",resize_canvas:"调整画布",crop_canvas:"裁剪画布",
   merge_layers_to_single:"合并图层",layer_effects:"非破坏效果"
 };
@@ -1244,17 +1356,19 @@ function chooseState(error){
 }
 function invokeTool(name,args){
   if(name==="pick_bitmap_folder")return chooseFolder().then(directory=>okResult("目录选择完成",{directory}));
+  if(name==="pick_export_path")return chooseSaveFile(args).then(filePath=>okResult("保存位置选择完成",{filePath}));
   const run=async()=>{
     const manager=name==="bitmap_workspace";
     const entry=["open_bitmap_workbench","get_bitmap_state"].includes(name);
     let w;
-    if(manager&&args.action==="open")w=openFolder(args.directory,true);
+    if(manager&&args.action==="create")w=createFolderProject(args.directory);
+    else if(manager&&args.action==="open")w=openFolder(args.directory);
     else if(manager&&args.action==="legacy")w=null;
     else{
       try{w=currentFolder();}
       catch(e){if(entry||manager)return chooseState(e.message);throw e;}
     }
-    if(manager&&!["current","open","legacy"].includes(args.action))throw Error("未知的目录操作");
+    if(manager&&!["current","create","open","legacy"].includes(args.action))throw Error("未知的目录操作");
     if(manager&&args.action==="current")return okResult(w?.directory||"尚未绑定本地目录",{...folderInfo(w),sessionHash:w?.id??null});
     if(w===undefined && name!=="describe_bitmap_tools"){
       if(entry)return chooseState();
@@ -1279,7 +1393,7 @@ function invokeTool(name,args){
       }
       if(w&&name==="select_bitmap_session")throw Error("请先切换到旧会话模式");
       const r=await runBoundTool(name,args);
-      if(w && (editLabels[name] || ["select_bitmap_document","set_bitmap_view","manage_bitmap_project","undo_bitmap_edit","redo_bitmap_edit","close_bitmap_document","import_bitmap_images","generate_bitmap","save_bitmap_documents"].includes(name) || (name==="project_versions"&&args.action!=="list"&&args.action!=="history") || (name==="import_project_chunk"&&args.last))){saveFolderView(w);loadedRevision=w.meta.revision;}
+      if(w && (editLabels[name] || ["select_bitmap_document","set_bitmap_view","manage_bitmap_project","undo_bitmap_edit","redo_bitmap_edit","close_bitmap_document","import_bitmap_images","generate_bitmap","register_generated_images","save_bitmap_documents"].includes(name) || (name==="project_versions"&&args.action!=="list"&&args.action!=="history") || (name==="import_project_chunk"&&args.last))){saveFolderView(w);loadedRevision=w.meta.revision;}
       if(r?.structuredContent){
         r.structuredContent={sessionHash:resolveSessionHash(args.sessionHash),...r.structuredContent,...folderInfo(w)};
         if(w&&entry)r.content[0].text+=" · 工作目录 "+w.directory;
@@ -1291,20 +1405,25 @@ function invokeTool(name,args){
   const job=folderQueue.then(run);folderQueue=job.catch(()=>{});return job;
 }
 function runBoundTool(name,args){
-  if(["read_bitmap_chunk","wait_for_change","describe_bitmap_tools","get_bitmap_image","list_bitmap_sessions"].includes(name))
+  if(["save_export_image","read_bitmap_chunk","wait_for_change","describe_bitmap_tools","get_bitmap_image","list_bitmap_sessions"].includes(name))
     return executeTool(name,args);
   const run=async()=>{
     const h=resolveSessionHash(args.sessionHash);
     if(h && name!=="set_bitmap_view" && name!=="import_project_chunk" && !(name==="project_versions" && ["open","list"].includes(args.action))) ensureProjects(h);
-    const label=editLabels[name] || (name==="manage_bitmap_project"&&args.action==="rename"?"项目改名":
-      name==="generate_bitmap"&&args.replaceIndex!=null?"AI 重绘":null);
+    const grouping=name==="transform_vector_elements" && ["group","ungroup"].includes(args.operation);
+    const label=grouping?(args.operation==="group"?"SVG 打组":"SVG 取消编组"):editLabels[name] || (name==="manage_bitmap_project"&&args.action==="rename"?"项目改名":
+      ["generate_bitmap","register_generated_images"].includes(name)&&args.replaceIndex!=null?"AI 重绘":null);
+    if(label && Number.isInteger(args.index) && ["write_layer_pixels","replace_layer_image","set_layer_offset","set_layer_transform","set_layer_blend","set_layer_adjustments","reset_layer_effects"].includes(name)){
+      const layer=readDocumentModel(h).layers.find(l=>l.index===args.index);
+      if(layer?.effects?.stackAdjustment)throw Error("请选择内容图层。调整图层可单独编辑蒙版和调色参数");
+    }
     const before=label?startEdit(h,args):null;
     if(name==="crop_canvas" || (name==="resize_canvas" && args.syncLayers)){
       const state=readDocumentModel(h),doc=state.documents.find(d=>d.id===(args.documentId||state.activeDocumentId));
       if(state.layers.some(l=>doc?.layerIndexes.includes(l.index) && l.effects?.original))
         throw Error("该项目含智能对象，请先解除保护或仅调整画布尺寸");
     }
-    if(label && ["write_layer_pixels","write_layer_svg","add_vector_element","update_vector_element","move_vector_element","delete_vector_element","rasterize_layer"].includes(name)){
+    if(label && ["write_layer_pixels","write_layer_svg","add_vector_element","update_vector_element","move_vector_element","delete_vector_element","delete_vector_elements","transform_vector_elements","boolean_vector_elements","rasterize_layer"].includes(name)){
       if(readDocumentModel(h).layers.find(l=>l.index===args.index)?.effects?.original) throw Error("请先解除智能对象保护，或使用替换内容");
     }
     const r=await executeTool(name,args);
@@ -1314,7 +1433,7 @@ function runBoundTool(name,args){
       finishEdit(target,before,label);
       if(sc && !sc.documents && target) sc.history=projectHistory(target,stateFor(target).activeDocument);
     }
-    else if(["generate_bitmap","manage_bitmap_project","import_bitmap_images","select_bitmap_session","close_bitmap_document"].includes(name) ||
+    else if(["generate_bitmap","register_generated_images","manage_bitmap_project","import_bitmap_images","select_bitmap_session","close_bitmap_document"].includes(name) ||
       (name==="import_project_chunk"&&args.last)) ensureProjects(target);
     if(sc?.documents && sc.activeDocument) sc.history=projectHistory(target,sc.activeDocument);
     if(sc && (name==="undo_bitmap_edit"||name==="redo_bitmap_edit"||name==="project_versions")) sc.revisionApplied=!!sc.documents;
@@ -1418,7 +1537,7 @@ async function executeTool(name, args) {
     }
     case "write_layer_pixels": {
       const h = resolveSessionHash(args.sessionHash);
-      const r = writeLayerPixels(h, args.index, args.dataUrl);
+      const r = writeLayerPixels(h, args.index, args.dataUrl, args.brushBase);
       // 故意不 bumpRevision：落笔方已经把画布换成本地 canvas，回推整份内联状态只会白烧带宽。
       return okResult(
         `已写入图层 index=${r.index}（${r.width}×${r.height}，${Math.round(r.bytes / 1024)}KB），笔触栈深 ${r.depth}`,
@@ -1465,7 +1584,7 @@ async function executeTool(name, args) {
     case "update_vector_element": {
       const h = resolveSessionHash(args.sessionHash);
       const patch = {};
-      for (const k of ["fill", "stroke", "strokeWidth", "opacity", "x", "y", "width", "height", "cx", "cy", "rx", "ry", "x1", "y1", "x2", "y2", "r", "from", "to", "kind", "points"]) {
+      for (const k of ["fill", "grad", "stroke", "strokeWidth", "opacity", "x", "y", "width", "height", "cx", "cy", "rx", "ry", "x1", "y1", "x2", "y2", "r", "from", "to", "kind", "points", "holes", "rotation"]) {
         if (args[k] !== undefined && args[k] !== null) patch[k] = args[k];
       }
       const r = updateVectorElement(h, args.index, args.elementId, patch);
@@ -1495,6 +1614,33 @@ async function executeTool(name, args) {
         `已删除元素 ${r.removed.elementId}（${r.removed.type}），该层还剩 ${r.elementCount} 个元素（草稿 · Ctrl+S 落盘，undo_layer_paint 可回退）`,
         { vectorEdit: { ...r, action: "delete" } },
       );
+    }
+    case "delete_vector_elements": {
+      const h = resolveSessionHash(args.sessionHash);
+      const r = deleteVectorElements(h, args.index, args.elementIds);
+      bumpRevision(h);
+      return okResult(`已删除 ${r.removed.length} 个图形，该层还剩 ${r.elementCount} 个（草稿 · Ctrl+S 落盘）`,
+        { vectorEdit: { ...r, action: "delete-many" } });
+    }
+    case "transform_vector_elements": {
+      const h = resolveSessionHash(args.sessionHash);
+      const r = transformVectorElements(h, args.index, args);
+      bumpRevision(h);
+      if(r.operation)return okResult((r.operation==="group"?"已打组":"已取消编组")+" · "+r.elementIds.length+" 个元素",{vectorEdit:{...r,action:r.operation}});
+      return okResult(`已变形 ${r.transformed.length} 个图形（草稿 · Ctrl+S 落盘）`,
+        { vectorEdit: { ...r, action: "transform" } });
+    }
+    case "boolean_vector_elements": {
+      const h = resolveSessionHash(args.sessionHash);
+      const r = booleanVectorElements(h, args.index, args.elementIds, args.operation);
+      bumpRevision(h);
+      return okResult(`布尔 ${args.operation}：${r.removedIds.length} 个图形 → ${r.added.length} 个多边形（草稿 · Ctrl+S 落盘）`,
+        { vectorEdit: { ...r, action: "boolean" } });
+    }
+    case "save_export_image": {
+      const saved = saveExportImage(args.fileName, args.dataUrl, args);
+      if (!saved.saved) return okResult("正在接收图片", saved);
+      return okResult(`已保存到 ${saved.filePath}（${Math.round(saved.bytes / 1024)} KB）`, saved);
     }
     case "save_bitmap_documents": {
       const h = resolveSessionHash(args.sessionHash);
@@ -1655,6 +1801,7 @@ async function executeTool(name, args) {
       chain.splice(target, 0, args.index);
       // Registry indices have gaps after archiving. Preserve each tab's actual stacking order.
       mutateView(h, v => {
+        if(doc.width&&doc.height)v.canvasSizes[doc.id]={width:doc.width,height:doc.height};
         v.order = snap.documents.flatMap(d => d === doc ? chain : d.layerIndexes);
         v.selected = args.index;
       });
@@ -1700,13 +1847,20 @@ async function executeTool(name, args) {
       if (region === undefined) throw new RpcError(-32602, "无效的选区");
       if (region && !["rect", "polygon", "freehand"].includes(region.type)) throw new RpcError(-32602, "无效的选区类型");
       const documentId=args.documentId || readDocumentModel(h).activeDocumentId;
+      if(documentId!==readDocumentModel(h).activeDocumentId)throw Error("当前标签页已切换，未改变新标签页的选区");
       mutateView(h, (v) => { v.selection = region ? { documentId, region } : null; });
       bumpRevision(h);
       return okResult(region ? "选区已保存" : "选区已清除", stateFor(h));
     }
     case "layer_effects": {
       const h=resolveSessionHash(args.sessionHash);
-      editEffects(h,args); bumpRevision(h);
+      if(args.action==="addAdjustmentLayer"){
+        const state=readDocumentModel(h);
+        const doc=state.documents.find(d=>d.id===state.activeDocumentId);
+        if(!doc?.layerIndexes.includes(args.index)||!args.values)throw Error("请选择当前项目图层并提供调整参数");
+        await addLayer(h,{documentId:doc.id,above:args.index,stackAdjustment:args.values});
+      }else editEffects(h,args);
+      bumpRevision(h);
       return okResult("图层效果已更新",stateFor(h));
     }
     case "project_versions":
@@ -1773,11 +1927,12 @@ async function executeTool(name, args) {
         : `已关闭标签页 ${r.name || r.documentId}（${r.closed} 张图片${r.filesDeleted ? `，已删除 ${r.filesDeleted} 个文件` : "，PNG 保留可恢复"}）`;
       return okResult(text, { ...s, closedDocumentId: r.restored ? null : r.documentId, closed: r });
     }
+    case "register_generated_images":
     case "generate_bitmap": {
       const h = resolveSessionHash(args.sessionHash);
       // generateAndRegister 已经把像素落盘、写进 images.json 并重建了文档模型；
       // 这里只回「模型结构 + 落盘回执」，不回像素：前端拿到后自己按模型加载。
-      const r = await generateAndRegister(h, args);
+      const r = name === "register_generated_images" ? await registerGeneratedImages(h,args) : await generateAndRegister(h,args);
       bumpRevision(h);
       const s = stateFor(h);
       const head = r.replaced
@@ -1843,7 +1998,7 @@ function buildHtml() {
   const konva = konvaJs.replace(/<\/script/gi, "<\\/script");
   if (!html.includes("/*__APP_JS__*/")) throw new Error("app.html 缺少 /*__APP_JS__*/ 占位符");
   if (!html.includes("/*__KONVA__*/")) throw new Error("app.html 缺少 /*__KONVA__*/ 占位符");
-  return html.replace("/*__KONVA__*/", konva).replace("/*__APP_JS__*/", js);
+  return html.replace("/*__KONVA__*/", ()=>konva).replace("/*__APP_JS__*/", ()=>js);
 }
 
 function readResource(params) {
@@ -1870,7 +2025,7 @@ function initializeResult(params) {
       extensions: { "io.modelcontextprotocol/ui": { mimeTypes: [MIME] } },
     },
     serverInfo: SERVER_INFO,
-    instructions: "项目库和历史由 project_versions 管理，非破坏编辑用 layer_effects。会话下每个标签页都是独立子项目，含一张图或多层图。先 list_bitmap_pages 核对当前项目，按 documentId 定位，不跨项目混用图层。用 manage_bitmap_project 新建、改名、排序。这是 SeedreamKit 位图工作台。工具按场景分 10 组（入口 / 打开·保存·切换 / 预览与取图 / 生图与回写 / 图层调整 / 图层结构 / 落笔 / 画布操作 / 撤销重做）。不确定该用哪个工具时，先调 describe_bitmap_tools 看场景索引与调用链。动手前先 list_bitmap_pages 看清标签页与图层（层上带 format:svg 的是矢量层、带 draft:true 的是还没落盘的内存草稿），取图用 get_bitmap_image（矢量层会自动栅格化成 PNG 再给你）。图层分两种格式：新建图层默认是 SVG 矢量层（add_layer 传 mode:vector），内容先进内存、标签页显示 *，save_bitmap_documents（Ctrl+S）才落成 .svg；模型生成/导入/替换回来的永远是位图 PNG。矢量层可以精确到单个图形：先 list_vector_elements({index}) 拿 elementId 与 bbox，再用 update_vector_element（改填充/描边/几何）/ move_vector_element（dx,dy 平移）/ delete_vector_element 只改那一个元素，同层其他图形不受影响——不要为了改一个矩形去 write_layer_svg 整层重写；界面上按 A 切到对象选择箭头，点画布里的图形即可选中，拖动微移、Delete 删除，选中后提要求会自动把图层与 elementId 带给 Agent。同一层内的落笔：位图走 write_layer_pixels，矢量走 write_layer_svg；填充、裁剪、同步缩放这类纯像素操作要求位图，先 rasterize_layer 转换。真正改写磁盘的只有 generate_bitmap / replace_layer_image / import_bitmap_images / merge_layers_to_single / crop_canvas / resize_canvas(syncLayers) / write_layer_pixels / save_bitmap_documents / rasterize_layer，其余是可撤销的视图状态或内存草稿（落笔可用 undo_layer_paint 回退）。模型返回的图片一律先落盘、再写 images.json 建文档模型、最后才加载到界面（generate_bitmap 回执只含结构与字节数，不含像素；要看图调 get_bitmap_image，要看界面调 get_bitmap_state）。绘画与排版在界面里完成：文字工具（T）支持字体库、字号、字重、斜体、下划线、删除线、对齐、字距、行高、描边、阴影、不透明度、旋转。"
+    instructions: "火山方舟不可用时，除非用户限定服务商，Agent 应自行选择并调用当前会话已授权、能完成任务的原生或其他 MCP 生图工具。仅在没有可用工具时提示「当前会话没有可用的生图工具，暂时无法生图。」不要自动弹配置面板。内容审核拒绝不得换工具重试。工作台外部生图结果只用 register_generated_images 回写一次。项目库和历史由 project_versions 管理，非破坏编辑用 layer_effects。会话下每个标签页都是独立子项目，含一张图或多层图。先 list_bitmap_pages 核对当前项目，按 documentId 定位，不跨项目混用图层。用 manage_bitmap_project 新建、改名、排序。这是 SeedreamKit 位图工作台。工具按场景分 10 组（入口 / 打开·保存·切换 / 预览与取图 / 生图与回写 / 图层调整 / 图层结构 / 落笔 / 画布操作 / 撤销重做）。不确定该用哪个工具时，先调 describe_bitmap_tools 看场景索引与调用链。动手前先 list_bitmap_pages 看清标签页与图层（层上带 format:svg 的是矢量层、带 draft:true 的是还没落盘的内存草稿），取图用 get_bitmap_image（矢量层会自动栅格化成 PNG 再给你）。图层分两种格式：新建图层默认是 SVG 矢量层（add_layer 传 mode:vector），内容先进内存、标签页显示 *，save_bitmap_documents（Ctrl+S）才落成 .svg；模型生成结果为位图。矢量层可以精确到单个图形：先 list_vector_elements({index}) 拿 elementId 与 bbox，再用 update_vector_element（改填充/描边/几何）/ move_vector_element（dx,dy 平移）/ delete_vector_element 只改那一个元素，同层其他图形不受影响——不要为了改一个矩形去 write_layer_svg 整层重写；界面上按 A 切到对象选择箭头，点画布里的图形即可选中，拖动微移、Delete 删除，选中后提要求会自动把图层与 elementId 带给 Agent。同一层内的落笔：位图走 write_layer_pixels，矢量走 write_layer_svg；填充、裁剪、同步缩放这类纯像素操作要求位图，先 rasterize_layer 转换。真正改写磁盘的只有 generate_bitmap / replace_layer_image / import_bitmap_images / merge_layers_to_single / crop_canvas / resize_canvas(syncLayers) / write_layer_pixels / save_bitmap_documents / rasterize_layer，其余是可撤销的视图状态或内存草稿（落笔可用 undo_layer_paint 回退）。模型返回的图片一律先落盘、再写 images.json 建文档模型、最后才加载到界面（generate_bitmap 回执只含结构与字节数，不含像素；要看图调 get_bitmap_image，要看界面调 get_bitmap_state）。绘画与排版在界面里完成：文字工具（T）支持字体库、字号、字重、斜体、下划线、删除线、对齐、字距、行高、描边、阴影、不透明度、旋转。"
   };
 }
 
@@ -1911,6 +2066,10 @@ export function handleRpc(msg) {
     const finish = (r) => isNotification ? null : { jsonrpc: "2.0", id, result: r };
     if (result && typeof result.then === "function") {
       return result.then(finish, (e) => {
+        if (e?.fallback) return finish({
+          isError:true, content:[{type:"text",text:e.fallback.message}],
+          structuredContent:{success:false,error:e.fallback}
+        });
         process.stderr.write(`[SeedreamKit] ${method} failed: ${e?.stack || e?.message}\n`);
         return isNotification ? null : rpcError(id, e?.code || -32603, e?.message || "Internal error");
       });

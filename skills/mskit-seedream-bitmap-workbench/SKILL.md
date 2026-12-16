@@ -64,6 +64,7 @@ description: SeedreamKit 位图工作台（Qoder thread 侧栏 MCP App）的操�
 
 | 工具 | 写什么 |
 | --- | --- |
+| `register_generated_images` | 其他工具生图后，传入 `images` 列表，每项含 `sourcePath` 绝对路径或 `dataUrl`。单图 single，组图 sequence，拆层 layer-stack。原位替换需带当前 `documentId` 和 `replaceIndex`。 |
 | `generate_bitmap` | 模型返回的每张图**先原子落盘**（`.part`→fsync→rename），全部就位后才写 `images.json` 建文档模型；`replaceIndex` 时另存新文件、旧名进 `previous_file_name`（不破坏原图）。回执**不含像素**，界面靠 `get_bitmap_state` 按模型加载 |
 | `replace_layer_image` | 只换该层像素，`index`/层数/分组不变 |
 | `import_bitmap_images` | 导入为新的单图标签页；来源可为 data URL、本地 `paths`、或系统「下载」目录（`fromDownloads`） |
@@ -137,9 +138,9 @@ description: SeedreamKit 位图工作台（Qoder thread 侧栏 MCP App）的操�
 
 | server | 工具 | 产物去向 |
 | --- | --- | --- |
-| `mskit-seedream-bitmap`（本技能） | `generate_bitmap` 等 39 个 | 当前位图会话目录 `~/.mskit/seedream/<hash>/`，注册进 `images.json`，**出现在工作台标签页里** |
+| `mskit-seedream-bitmap`（本技能） | `generate_bitmap`、`register_generated_images` 等 | 当前位图会话目录 `~/.mskit/seedream/<hash>/`，注册进 `images.json`，**出现在工作台标签页里** |
 | `mskit-mcp-seedream` | `text_to_image` / `image_to_image` / `multi_image_fusion` / `sequential_generation` | 图片目录 `~/.mskit/images/<日期>/<工具>/`，**不进工作台** |
 
 - 用户在工作台里改图 → 用 `generate_bitmap`，别再调 `text_to_image`（产物会落在工作台外面）。
 - 用户只是要一张图、没有工作台上下文 → 用生成服务器，见技能 `mskit-seedream-image-generation`。
-- 两者共用同一份 `ARK_API_KEY` / `ARK_BASE_URL` / `SEEDREAM_MODEL_ID` 配置；报 401/402/403 时按生成技能里的配置章节处理，不要在这里另找配置入口。
+- 两者共用同一份 `ARK_API_KEY` / `ARK_BASE_URL` / `SEEDREAM_MODEL_ID` 配置；火山方舟不可用时，除非用户限定服务商，Agent 应自行选择并调用当前会话已授权、能完成任务的原生或其他 MCP 生图工具。仅在没有可用工具时提示「当前会话没有可用的生图工具，暂时无法生图。」不要自动弹配置面板。使用 get_bitmap_image 取参考图，保留选区和尺寸。外部工具的真实结果用 register_generated_images 写回一次，失败后保留已有图片，不重复生成。内容审核拒绝不得绕过。

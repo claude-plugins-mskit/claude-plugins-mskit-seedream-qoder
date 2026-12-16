@@ -19,21 +19,26 @@ import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
-  readRegistry, writeRegistry, seedreamRoot, originalsDir, archiveOriginal,
+  readGeneratedImage, readRegistry, writeRegistry, seedreamRoot, originalsDir, archiveOriginal,
   readDocumentModel, documentModelSummary, imageSizeOf, svgToPngBuffer, dropDraft, writeFileAtomic,
 } from "./store.mjs";
 import { loadSeedreamDeps } from "./dep-loader.mjs";
 
-let _depsPromise = null;
+function generationFailure(error, routing) {
+  const fallback = routing.arkFallback(error);
+  if (!fallback) return error;
+  return Object.assign(new Error(fallback.message), { fallback });
+}
+
 async function api() {
-  if (!_depsPromise) {
-    _depsPromise = loadSeedreamDeps().then(({ getActiveConfig, SeedreamClient }) => ({
-      config: getActiveConfig,
-      Client: SeedreamClient,
-    }));
+  const {getActiveConfig, SeedreamClient, routing} = await loadSeedreamDeps();
+  try {
+    const config = getActiveConfig();
+    routing.requireArkConfig(config);
+    return {config, Client:SeedreamClient, routing};
+  } catch (error) {
+    throw generationFailure(error, routing);
   }
-  const { config, Client } = await _depsPromise;
-  return { config: config(), Client };
 }
 
 /** 测试环境用假客户端：返回给定数量的 1x1 PNG data URI，不触网。 */
@@ -167,7 +172,7 @@ export async function generateAndRegister(explicitHash, args) {
 
   const fullPrompt = prompt + describeRegion(args.region);
   const mocking = process.env.SEEDREAM_BITMAP_MOCK === "1";
-  const { config, Client: RealClient } = mocking
+  const { config, Client: RealClient, routing } = mocking
     ? { config: { model_id: "mock", default_size: "1K", default_watermark: false }, Client: MockClient }
     : await api();
   const Client = mocking ? MockClient : RealClient;
@@ -199,17 +204,57 @@ export async function generateAndRegister(explicitHash, args) {
     throw new Error("replaceIndex="+replaceIndex+" 对应的图层不存在或已归档");
   }
   originalsDir(dir);
-  const client = new Client(config);
-  const apiResult = await client.call(tool, request, false);
-  let items = (Array.isArray(apiResult?.data) ? apiResult.data : []).map(decodeItem).filter(Boolean);
-  const batch="模型-"+Date.now()+"-"+randomUUID();
-  const originals=items.map((buf,i)=>archiveOriginal(dir,batch+"-"+(i+1),extFromBytes(buf),buf));
-  if (!apiResult?.success) {
-    const err = apiResult?.error || {};
-    throw new Error(`生图失败：${err.message || err.msg || "API 未返回图片"}`);
+  let items;
+  try {
+    const apiResult = await new Client(config).call(tool, request, false);
+    const data = Array.isArray(apiResult?.data) ? apiResult.data : [];
+    items = data.map(decodeItem).filter(Boolean);
+    if (!items.length) {
+      if (data.some(x => x?.url)) throw Error("返回了图片链接，请取回已有结果，不要重新生成");
+      const detail = apiResult?.error || data.find(x => x?.error)?.error;
+      throw routing.arkResponseError(typeof detail === "string" ? {message:detail} : detail);
+    }
+  } catch (error) {
+    throw mocking ? error : generationFailure(error, routing);
   }
+  return persistGeneration({hash,dir,reg,tool,resultKind,fullPrompt,replaceIndex,target,items,referencePaths});
+}
 
-  if (!items.length) throw new Error("生图成功但未返回可保存的图片");
+// 外部生图工具由宿主 Agent 调用。仅接收实际产物，不加载方舟配置或重新发起生成。
+export async function registerGeneratedImages(explicitHash, args) {
+  const {hash, dir, reg} = readRegistry(explicitHash);
+  if (!hash || !dir || !reg) throw Error("请先打开工作台项目。已生成的图片无需重新生成");
+  const {images, resultKind = "single", replaceIndex = null, documentId} = args;
+  if (!Array.isArray(images) || !images.length || images.length > 20) throw Error("需要 1 到 20 张生成结果");
+  if (!["single","sequence","layer-stack"].includes(resultKind) || (resultKind === "single" && images.length !== 1))
+    throw Error("单图只能传一张，多图请选择 sequence 或 layer-stack");
+  const state = readDocumentModel(hash);
+  const doc = state.documents.find(d => d.id === state.activeDocumentId);
+  if (documentId != null && documentId !== doc?.id) throw Error("当前标签页已切换，请重新核对生成结果的目标");
+  let target = null;
+  if (replaceIndex != null) {
+    if (!Number.isInteger(replaceIndex) || resultKind !== "single" || !documentId || !doc?.layerIndexes.includes(replaceIndex))
+      throw Error("替换仅支持当前 documentId 内的单个图层");
+    const layer = state.layers.find(l => l.index === replaceIndex);
+    if (!layer || layer.locked || layer.effects?.stackAdjustment || layer.effects?.original)
+      throw Error("请选择当前项目中未锁定、未保护的内容图层");
+    target = reg.images[replaceIndex];
+  }
+  const items = [];
+  let bytes = 0;
+  for (const image of images) {
+    const buf = await readGeneratedImage(image);
+    bytes += buf.length;
+    if (bytes > 128 * 1024 * 1024) throw Error("单次回写上限 128 MB");
+    items.push(buf);
+  }
+  return persistGeneration({hash,dir,reg,tool:"agent_image",resultKind,fullPrompt:String(args.prompt || ""),
+    replaceIndex,target,items,referencePaths:[]});
+}
+
+async function persistGeneration({hash,dir,reg,tool,resultKind,fullPrompt,replaceIndex,target,items,referencePaths}) {
+  const batch = "模型-" + Date.now() + "-" + randomUUID();
+  const originals = items.map((buf,i) => archiveOriginal(dir,batch+"-"+(i+1),extFromBytes(buf),buf));
   // 单图结果只保留第一张；组图/拆图保留全部。
   if (resultKind === "single") items = items.slice(0, 1);
 
@@ -229,7 +274,7 @@ export async function generateAndRegister(explicitHash, args) {
   } else {
     for (const buf of items) {
       const ext = extFromBytes(buf);
-      const safe = (args.prompt || "image").replace(/[^\w\u4e00-\u9fa5-]/g, "_").slice(0, 24) || "image";
+      const safe = (fullPrompt || "image").replace(/[^\w\u4e00-\u9fa5-]/g, "_").slice(0, 24) || "image";
       plans.push({ buf, ext, fileName: `gen-${randomUUID().slice(0, 8)}-${safe}${ext}` });
     }
   }
@@ -261,6 +306,7 @@ export async function generateAndRegister(explicitHash, args) {
       // 模型只回位图：矢量层被替换后就不再是矢量层了。
       delete target.format;
       delete target.draft;
+      if (target.effects) delete target.effects.brushBase;
       if (shape) { target.width = shape.width; target.height = shape.height; }
       if (wasVector) dropDraft(hash, replaceIndex);
       replaced = {

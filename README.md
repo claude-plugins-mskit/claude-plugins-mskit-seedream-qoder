@@ -5,9 +5,30 @@ Seedream 图像生成插件，**纯 Node.js 实现**（v5.0 起已移除全部 P
 1. **生成服务器**（`node-server/`）—— MCP 工具：文生图、图生图、多图融合、组图生成、图层拆分、图片浏览、模型能力查询、对话内嵌配置面板。
 2. **位图工作台**（`thread-app/`）—— Qoder `thread` 类型 MCP App：Konva.js 画布，组图多标签浏览、多 PNG 分层叠加、图层管理、选区工具、页面内对话框。
 
+## 橡皮擦（5.10.9）
+
+按 `E` 或点击画笔下方的橡皮擦，拖动擦除笔迹。按 `[` 和 `]` 调整大小，按 `B` 切回画笔。位图选区有效时，擦除只影响选区内的像素。
+
+- **仅擦笔迹**会恢复本版本记录的位图底图，保留后续绘制的文字和图形。旧版已合入位图的内容、导出后重新导入的平面图像没有笔迹记录。
+- **擦至透明**可直接擦掉位图像素，包括底图。重新进入橡皮擦时默认回到仅擦笔迹。
+- SVG 图层只擦除工作台中的画笔路径，文字和几何图形保持可编辑。用 `Ctrl / ⌘ + S` 保存擦除结果。
+
+## 选区、打组与混合模式（5.10.8）
+
+- 按 `A` 在位图图层拖出像素选区，按 `B` 在选区内绘画。按 `Esc` 或 `Ctrl / ⌘ + D` 取消选择后可继续在整层绘画。
+- 在 SVG 图层用 `A` 点选、框选或按住 Shift 多选。矩形、多边形和手绘选区也会选择相交的 SVG 元素。黄色高亮只显示在工作台。
+- 同一 SVG 图层多选后按 `Ctrl / ⌘ + G` 打组，拖动组内元素移动整组，拖动四角等比缩放，拖顶部手柄旋转。按 `Ctrl / ⌘ + Shift + G` 取消编组。保存 SVG 时保留分组。
+- 在图层面板的“混合模式”选择叠加方式。内容图层先应用自身的调色参数，再按所选模式与下方图层合成。底部三个图标依次为新建、复制和删除。
+
+## 调色和选择（5.10.7）
+
+- **调整图层**插入所选层上方，对下方可见内容的合成结果调色。左侧编辑蒙版，右侧编辑参数。每层使用一种调整，多种调整按堆叠顺序生效。
+- **图层调整**附属于指定内容层，跟随该层移动，仅改变这一层。
+- **图层选择器 V** 移动、旋转或缩放内容层。**对象选择器 A** 变换 SVG 内的选中元素。两者都保持画布尺寸和原点不变。
+
 ## 本地项目（5.9.0）
 
-启动时自动恢复当前会话绑定的项目，未绑定则检查会话目录中已有的 seedream.project.json。没有可用项目时直接进入空面板，按需点击顶部“打开文件夹”选择目录或输入绝对路径。Windows 可以使用“浏览”。根目录的 seedream.project.json 保存标签页清单、图层布局与视图，.seedream 子目录保存素材、草稿和版本。新项目默认创建 1920 × 1080 的透明 SVG 画布。迁移、备份时请复制整个文件夹，包括隐藏目录。旧版会话仍可从“打开文件夹 → 旧会话”访问。旧项目可通过工作台的项目 JSON 导出和导入迁移。
+启动时自动恢复当前会话绑定的项目，未绑定则检查会话目录中已有的 seedream.project.json。没有可用项目时直接进入空面板，按需点击顶部“打开文件夹”选择目录或输入绝对路径。Windows 和 macOS 可点击“浏览”选择目录。新建时会忽略 Finder 的 .DS_Store 文件。根目录的 seedream.project.json 保存标签页清单、图层布局与视图，.seedream 子目录保存素材、草稿和版本。新项目默认创建 1920 × 1080 的透明 SVG 画布。迁移、备份时请复制整个文件夹，包括隐藏目录。旧版会话仍可从“打开文件夹 → 旧会话”访问。旧项目可通过工作台的项目 JSON 导出和导入迁移。
 
 Agent 调用 bitmap_workspace，传 {"action":"current"} 获取 workingDirectory 和 projectFile。用户明确指定文件夹后传 {"action":"open","directory":"D:/Design/Banner"}。在目录改变后重新读取 get_bitmap_state。按 QODER_SESSION_ID 记住选择，缺省时共用本机默认绑定。此设置提供 MCP 的文件基准路径，不改变 Qoder 终端的进程目录。不要在多个窗口同时写入同一项目。
 
@@ -50,7 +71,11 @@ Agent 调用 bitmap_workspace，传 {"action":"current"} 获取 workingDirectory
 
 ## 安装与启动
 
-两个项目都用 Vite 打包成单个 ESM 文件，首次使用需分别安装依赖并构建：
+通用 ZIP 已构建完成，包含 Windows、macOS 和 Linux（glibc / musl）各自的 x64 与 ARM64 图片处理库。解压到 Qoder 插件目录后重新加载即可，无需安装 npm 依赖。请保留整个插件目录，包括隐藏文件和 `node-server/node_modules`。
+
+## 从源码构建
+
+以下命令仅用于开发副本。两个项目分别使用 Vite 构建。
 
 ```bash
 cd node-server
@@ -72,11 +97,11 @@ npm test             # 可选：483 项断言
 
 构建完成后，宿主按 `.mcp.json` 自动启动两个 server（stdio）。
 
-在仓库根目录执行 `node scripts/package.mjs` 可生成 Qoder 测试包 `releases/mskit-seedream-<version>.zip`；打包会排除依赖库、工作区记录与预览文件。解压后的安装步骤见 `QODER-TEST.md`。会话启动钩子 `hooks/scripts/session_start.mjs` 由宿主在 SessionStart 时调用。
+在仓库根目录执行 `node scripts/package.mjs` 可生成 Qoder 通用包 `releases/mskit-seedream-<version>-universal.zip`，内含跨平台运行依赖和独立预览文件。解压后的安装步骤见 `QODER-TEST.md`。会话启动钩子 `hooks/scripts/session_start.mjs` 由宿主在 SessionStart 时调用。
 
 ## 配置
 
-配置统一存放在用户主目录 `~/.mskit/.env`，三个键：`ARK_API_KEY`、`ARK_BASE_URL`、`SEEDREAM_MODEL_ID`。可用对话内的 `open_config_panel` / `configure` 等工具写入，无需手动编辑文件。会话开始时显示插件版本、功能简介和「打开 SeedreamKit 工作台」口令。启动钩子只向助手提供缺失项名称，不传入配置值。生图配置缺失时，在用户请求生图或设置时再打开配置面板。本地编辑无需 API Key。
+配置统一存放在用户主目录 `~/.mskit/.env`，三个键：`ARK_API_KEY`、`ARK_BASE_URL`、`SEEDREAM_MODEL_ID`。可用对话内的 `open_config_panel` / `configure` 等工具写入，无需手动编辑文件。会话开始时显示插件版本、功能简介和「打开 SeedreamKit 工作台」口令。启动钩子只向助手提供缺失项名称，不传入配置值。仅在用户明确要求配置时打开面板。生图时 `get_generation_status` 静默检查本地配置，不发起付费请求。火山方舟不可用时，除非用户限定服务商，Agent 应自行选择并调用当前会话已授权、能完成任务的原生或其他 MCP 生图工具。仅在没有可用工具时提示「当前会话没有可用的生图工具，暂时无法生图。」不要自动弹配置面板。工作台可通过 `register_generated_images` 接收其他工具生成的本地图片并保存原始图。本地编辑无需 API Key。
 
 ## 图片与会话目录
 

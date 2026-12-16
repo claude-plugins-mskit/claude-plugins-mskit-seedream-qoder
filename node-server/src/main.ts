@@ -56,8 +56,15 @@ async function main(): Promise<void> {
   if (args.authToken) process.env.SEEDREAM_HTTP_AUTH_TOKEN = args.authToken;
 
   // 触发配置构建与日志级别设置
-  const config = getActiveConfig();
-  setLogLevel(config.log_level);
+  // stdio 在配置无效时仍须提供状态工具。HTTP 传输必须先通过完整配置校验。
+  let configured = false;
+  try {
+    setLogLevel(getActiveConfig().log_level);
+    configured = true;
+  } catch (error) {
+    if (args.transport !== "stdio") throw error;
+    log.warning("火山方舟配置无效，生图工具将返回备用工具提示");
+  }
   log.info(`Seedream MCP Node 版启动，传输=${args.transport}`);
 
   // 宿主会话 ID 优先：确保生成服务与位图工作台写入/读取同一个 hash 目录。
@@ -65,8 +72,10 @@ async function main(): Promise<void> {
   const envSessionId = [process.env.QODER_SESSION_ID, process.env.SEEDREAM_SESSION_ID]
     .find((v) => v && v.trim() && !/^\$\{[^{}]+\}$/.test(v.trim()));
   // 每个进程对应一个会话工作目录：~/.mskit/seedream/<sha256(sessionId)>/。
-  const session = initSession(args.sessionId || envSessionId);
-  log.info(`会话 hash=${session.sessionHash}`);
+  if (configured) {
+    const session = initSession(args.sessionId || envSessionId);
+    log.info(`会话 hash=${session.sessionHash}`);
+  }
 
   const server = createServer();
 
@@ -80,7 +89,7 @@ async function main(): Promise<void> {
     const http = await import("node:http");
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     await server.connect(transport);
-    const token = config.http_auth_token;
+    const token = getActiveConfig().http_auth_token;
     const httpServer = http.createServer(async (req, res) => {
       const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
       if (url.pathname === "/health") {

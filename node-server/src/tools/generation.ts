@@ -14,6 +14,7 @@ import {
   validateSequentialImageLimit, validateSequentialGenerationSupport,
 } from "../utils/core/validators.js";
 import { buildToolResult, generationErrorStructured, summarizeStructured } from "./outputs.js";
+import { requireArkConfig, arkFallback, arkResponseError } from "../utils/core/routing.js";
 import { log } from "../utils/core/log.js";
 
 export interface GenerationParams {
@@ -40,8 +41,10 @@ export type GenerationToolName = "text_to_image" | "image_to_image" | "multi_ima
 
 function errResult(tool: string, exc: unknown): CallToolResult {
   const type = exc instanceof SeedreamValidationError ? "validation_error" : "api_error";
-  const message = formatErrorForUser(exc);
+  const fallback = arkFallback(exc);
+  const message = fallback?.message ?? formatErrorForUser(exc);
   const structured = generationErrorStructured(tool, type, message);
+  if (fallback) structured.error = { type, ...fallback };
   return buildToolResult(structured, { isError: true, text: message });
 }
 
@@ -112,6 +115,7 @@ function buildCommonRequest(
 export async function executeGeneration(tool: GenerationToolName, params: GenerationParams): Promise<CallToolResult> {
   try {
     const config = getActiveConfig();
+    requireArkConfig(config);
     const v = validateCommon(params, tool);
     const client = new SeedreamClient(config);
     const requestBase = buildCommonRequest(v);
@@ -149,7 +153,7 @@ export async function executeGeneration(tool: GenerationToolName, params: Genera
     const target=await prepareOriginals();
     // 并行 request_count 次
     const tasks = Array.from({ length: v.requestCount }, () => client.call(tool, requestBase, v.stream));
-    const results = await Promise.all(tasks);
+    const results = await Promise.allSettled(tasks);
 
     // 聚合数据
     const allData: Array<Record<string, unknown>> = [];
@@ -158,15 +162,35 @@ export async function executeGeneration(tool: GenerationToolName, params: Genera
     let firstError: Record<string, unknown> | undefined;
     let truncatedEvents: number | undefined;
     let deadlineExceeded: boolean | undefined;
-    for (const r of results) {
+    let failure: unknown;
+    for (const itemResult of results) {
+      if (itemResult.status === "rejected") {
+        if (!failure || !arkFallback(itemResult.reason)) failure = itemResult.reason;
+        status = "partial";
+        continue;
+      }
+      const r = itemResult.value;
       for (const item of r.data) {
-        if (item && typeof item === "object") allData.push(item as Record<string, unknown>);
+        if (!item || typeof item !== "object") continue;
+        const image = item as Record<string, unknown>;
+        if ([image.url, image.b64_json].some(x => typeof x === "string" && x.trim())) allData.push(image);
+        else if (image.error) firstError ??= typeof image.error === "object" ? image.error as Record<string, unknown> : {message:String(image.error)};
       }
       usage = { ...usage, ...r.usage };
       if (r.status && r.status !== "completed") status = r.status;
       if (r.error) firstError = r.error;
       if (r.truncated_events) truncatedEvents = (truncatedEvents ?? 0) + r.truncated_events;
       if (r.deadline_exceeded) deadlineExceeded = true;
+    }
+
+    if (!allData.length) {
+      if (failure && !arkFallback(failure)) return errResult(tool, failure);
+      return errResult(tool, firstError ? arkResponseError(firstError) : failure ?? arkResponseError());
+    }
+    // 已经拿到部分图片时先保留，避免整批再次生成。
+    if (failure || firstError) {
+      status = "partial";
+      firstError ??= { type: "partial", message: "部分请求失败，请保留已生成图片，勿重复整批调用。" };
     }
 
     // 自动保存
@@ -206,7 +230,7 @@ export async function executeGeneration(tool: GenerationToolName, params: Genera
       deadline_exceeded: deadlineExceeded ?? null,
     };
 
-    return buildToolResult(structured, { text: [summarizeStructured(structured),autoSaveSummary.note].filter(Boolean).join("\n") });
+    return buildToolResult(structured, { text: [summarizeStructured(structured),status === "partial" ? "仅部分成功，请保留已有结果，勿整批重试。" : "",autoSaveSummary.note].filter(Boolean).join("\n") });
   } catch (exc) {
     log.error(`工具执行失败: ${String(exc)}`);
     return errResult(tool, exc);

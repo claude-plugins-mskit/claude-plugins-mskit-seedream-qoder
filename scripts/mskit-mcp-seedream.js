@@ -28815,6 +28815,18 @@ function extractMessage(value, limit = 500) {
 	} else text = String(value);
 	return text.length > limit ? text.slice(0, limit) + "…" : text;
 }
+function responseError(endpoint, status, body) {
+	let code;
+	try {
+		const parsed = JSON.parse(body);
+		const value = parsed?.error?.code ?? parsed?.code;
+		if (typeof value === "string") code = value;
+	} catch {}
+	return new SeedreamAPIError(`${endpoint} API 调用失败（HTTP ${status}）: ${extractMessage(body)}`, {
+		statusCode: status,
+		code
+	});
+}
 var SeedreamClient = class {
 	config;
 	constructor(config) {
@@ -28842,7 +28854,10 @@ var SeedreamClient = class {
 	normalizeResult(payload) {
 		const data = Array.isArray(payload.data) ? payload.data : payload.data != null ? [payload.data] : [];
 		let status = typeof payload.status === "string" ? payload.status : null;
-		const topError = payload.error && typeof payload.error === "object" && !Array.isArray(payload.error) ? payload.error : null;
+		const topError = payload.error && typeof payload.error === "object" && !Array.isArray(payload.error) ? payload.error : typeof payload.error === "string" && payload.error ? { message: payload.error } : /blocked|sensitive|moderation|filtered|safety/i.test(String(payload.finish_reason || status || "")) ? {
+			code: "content_filter",
+			message: "内容审核未通过"
+		} : null;
 		const hasValidImage = data.some((item) => {
 			if (!item || typeof item !== "object") return false;
 			const obj = item;
@@ -28895,11 +28910,11 @@ var SeedreamClient = class {
 						continue;
 					}
 					const errBody = await response.text().catch(() => "");
-					throw new SeedreamAPIError(`${endpoint} API 调用失败（HTTP ${response.status}）: ${extractMessage(errBody)}`, { statusCode: response.status });
+					throw responseError(endpoint, response.status, errBody);
 				}
 				if (!response.ok) {
 					const errBody = await response.text().catch(() => "");
-					throw new SeedreamAPIError(`${endpoint} API 调用失败（HTTP ${response.status}）: ${extractMessage(errBody)}`, { statusCode: response.status });
+					throw responseError(endpoint, response.status, errBody);
 				}
 				if (stream || (response.headers.get("content-type") || "").includes("text/event-stream")) return await this.parseSse(response, endpoint);
 				const payload = await response.json();
@@ -28927,7 +28942,7 @@ var SeedreamClient = class {
 	}
 	/** 解析 SSE 流：累积 data 事件，取最后一个含 data 或完整结果的事件。 */
 	async parseSse(response, endpoint) {
-		if (!response.body) throw new SeedreamAPIError(`${endpoint} 流式响应无内容`);
+		if (!response.body) throw new SeedreamAPIError(`${endpoint} 流式响应无内容`, { code: "empty_stream" });
 		const reader = response.body.getReader();
 		const decoder = new TextDecoder();
 		let buffer = "";
@@ -29541,11 +29556,75 @@ function summarizeStructured(structured) {
 	}
 	return compactJson(clone);
 }
+// src/utils/core/routing.ts
+var GENERATION_POLICY = "火山方舟不可用时，除非用户限定服务商，Agent 应自行选择并调用当前会话已授权、能完成任务的原生或其他 MCP 生图工具。仅在没有可用工具时提示「当前会话没有可用的生图工具，暂时无法生图。」不要自动弹配置面板。";
+function unavailable(reason) {
+	return {
+		provider: "volcengine_ark",
+		reason,
+		nextAction: "use_agent_image_tool",
+		message: "火山方舟当前不可用（" + reason + "）。火山方舟不可用时，除非用户限定服务商，Agent 应自行选择并调用当前会话已授权、能完成任务的原生或其他 MCP 生图工具。仅在没有可用工具时提示「当前会话没有可用的生图工具，暂时无法生图。」不要自动弹配置面板。"
+	};
+}
+function requireArkConfig(config) {
+	if ([
+		config.api_key,
+		config.base_url,
+		config.model_id
+	].some((v) => !v?.trim() || /^\$\{[^{}]+\}$/.test(v.trim()))) throw new SeedreamConfigError("火山方舟配置不完整");
+}
+function generationStatus() {
+	try {
+		requireArkConfig(getActiveConfig());
+		return {
+			provider: "volcengine_ark",
+			configured: true,
+			networkChecked: false,
+			nextAction: "try_ark",
+			message: "火山方舟本地配置齐全，未联网验证。仅在用户需要生图时调用。"
+		};
+	} catch (e) {
+		return {
+			configured: false,
+			networkChecked: false,
+			...unavailable(e instanceof SeedreamConfigError && e.message === "火山方舟配置不完整" ? "missing_config" : "invalid_config")
+		};
+	}
+}
+function arkFallback(e) {
+	if (e instanceof SeedreamConfigError) return unavailable("configuration");
+	if (e instanceof SeedreamNetworkError || e instanceof SeedreamTimeoutError) return unavailable("network");
+	if (!(e instanceof SeedreamAPIError)) return null;
+	const detail = [e.code, e.message].join(" ");
+	if (/sensitive|moderation|violation|content[_. -]?(filter|policy|safety|block)|safety|unsafe|prohibited|审核|安全|敏感|违规|违禁/i.test(detail)) return null;
+	const status = e.statusCode ?? Number(e.code);
+	if ([
+		401,
+		402,
+		403,
+		404,
+		408,
+		429
+	].includes(status) || status >= 500 && status < 600) return unavailable("http_" + status);
+	if (/InvalidEndpointOrModel|ModelNotOpen|ModelNotFound|InvalidApiKey|unauthorized|AuthenticationError|AccessDenied|quota|InsufficientBalance|Rate[ _-]?Limit|TooManyRequests|ServiceUnavailable|InternalServerError|timeout|empty_stream|empty_result|未配置|余额不足|限流/i.test(detail)) return unavailable("provider");
+	return null;
+}
+function arkResponseError(error) {
+	if (!error) return new SeedreamAPIError("火山方舟未返回图片", { code: "empty_result" });
+	const code = String(error.code || error.type || error.status_code || "");
+	return new SeedreamAPIError(String(error.message || error.msg || code || "火山方舟请求失败"), { code });
+}
 // src/tools/generation.ts
 function errResult(tool, exc) {
 	const type = exc instanceof SeedreamValidationError ? "validation_error" : "api_error";
-	const message = formatErrorForUser(exc);
-	return buildToolResult(generationErrorStructured(tool, type, message), {
+	const fallback = arkFallback(exc);
+	const message = fallback?.message ?? formatErrorForUser(exc);
+	const structured = generationErrorStructured(tool, type, message);
+	if (fallback) structured.error = {
+		type,
+		...fallback
+	};
+	return buildToolResult(structured, {
 		isError: true,
 		text: message
 	});
@@ -29604,6 +29683,7 @@ function buildCommonRequest(v) {
 async function executeGeneration(tool, params) {
 	try {
 		const config = getActiveConfig();
+		requireArkConfig(config);
 		const v = validateCommon(params, tool);
 		const client = new SeedreamClient(config);
 		const requestBase = buildCommonRequest(v);
@@ -29633,15 +29713,27 @@ async function executeGeneration(tool, params) {
 		Object.assign(requestBase, extra);
 		const target = await prepareOriginals();
 		const tasks = Array.from({ length: v.requestCount }, () => client.call(tool, requestBase, v.stream));
-		const results = await Promise.all(tasks);
+		const results = await Promise.allSettled(tasks);
 		const allData = [];
 		let usage = {};
 		let status = "completed";
 		let firstError;
 		let truncatedEvents;
 		let deadlineExceeded;
-		for (const r of results) {
-			for (const item of r.data) if (item && typeof item === "object") allData.push(item);
+		let failure;
+		for (const itemResult of results) {
+			if (itemResult.status === "rejected") {
+				if (!failure || !arkFallback(itemResult.reason)) failure = itemResult.reason;
+				status = "partial";
+				continue;
+			}
+			const r = itemResult.value;
+			for (const item of r.data) {
+				if (!item || typeof item !== "object") continue;
+				const image = item;
+				if ([image.url, image.b64_json].some((x) => typeof x === "string" && x.trim())) allData.push(image);
+				else if (image.error) firstError ??= typeof image.error === "object" ? image.error : { message: String(image.error) };
+			}
 			usage = {
 				...usage,
 				...r.usage
@@ -29650,6 +29742,17 @@ async function executeGeneration(tool, params) {
 			if (r.error) firstError = r.error;
 			if (r.truncated_events) truncatedEvents = (truncatedEvents ?? 0) + r.truncated_events;
 			if (r.deadline_exceeded) deadlineExceeded = true;
+		}
+		if (!allData.length) {
+			if (failure && !arkFallback(failure)) return errResult(tool, failure);
+			return errResult(tool, firstError ? arkResponseError(firstError) : failure ?? arkResponseError());
+		}
+		if (failure || firstError) {
+			status = "partial";
+			firstError ??= {
+				type: "partial",
+				message: "部分请求失败，请保留已生成图片，勿重复整批调用。"
+			};
 		}
 		const autoSaveSummary = await autoSave(allData, {
 			enabled: params.auto_save == null ? config.auto_save_enabled : Boolean(params.auto_save),
@@ -29687,7 +29790,11 @@ async function executeGeneration(tool, params) {
 			truncated_events: truncatedEvents ?? null,
 			deadline_exceeded: deadlineExceeded ?? null
 		};
-		return buildToolResult(structured, { text: [summarizeStructured(structured), autoSaveSummary.note].filter(Boolean).join("\n") });
+		return buildToolResult(structured, { text: [
+			summarizeStructured(structured),
+			status === "partial" ? "仅部分成功，请保留已有结果，勿整批重试。" : "",
+			autoSaveSummary.note
+		].filter(Boolean).join("\n") });
 	} catch (exc) {
 		log.error(`工具执行失败: ${String(exc)}`);
 		return errResult(tool, exc);
@@ -30061,9 +30168,9 @@ function saveConfigFromPanel(baseUri, apiKey, modelId) {
 	};
 }
 // src/skills/mskit-seedream-image-generation/SKILL.md?raw
-var SKILL_default = "---\r\nname: mskit-seedream-image-generation\r\ndescription: Seedream 图像生成 MCP 服务器的使用指南，覆盖会话启动自动检查配置状态（已配置则简报、未配置则拉起 open_config_panel 表单）、首次配置 API Key（含内嵌配置界面）、文生图、图生图、多图融合、组图生成与图层拆分。当用户要求生成图片、画图、改图、换风格、融合多张图、制作连环画或故事书、拆分图层、生成透明背景，或说「配置」「填 key」「我的 API Key 是…」「打开配置界面」「用表单配置」要求配置密钥，或需要调用 text_to_image、image_to_image、multi_image_fusion、sequential_generation、browse_images、get_model_info、configure、get_config、set_base_uri、set_api_key、set_model_id、open_config_panel、read_config_for_panel、save_config_from_panel 工具，确认当前模型能力与尺寸档位，排查 401/402/403/413/429 报错，以及找回已保存的图片时使用本技能。Use when generating or editing images via the Seedream MCP server, or when the user needs to configure the API key in chat or in the embedded MCP App panel.\r\n---\r\n\r\n# Seedream 图像生成指南\r\n\r\n## 何时使用本技能\r\n\r\n- 用户要求生成图片、画图、作画（文生图）\r\n- 用户要求修改图片、换风格、换背景（图生图）\r\n- 用户要求把多张图片融合、合成、拼贴（多图融合）\r\n- 用户要求制作连环画、故事书、分镜组图（组图生成）\r\n- 用户要求拆分图层、生成透明背景素材\r\n- 用户询问当前模型与能力，或要找回之前生成的图片\r\n- 用户要求打开配置界面、用表单填写配置（支持 MCP Apps 的宿主可用 `open_config_panel`）\r\n\r\n## 会话启动：先查状态再决定是否拉起表单\r\n\r\n插件通过 SessionStart hook（会话启动钩子）在每次新会话注入配置检查提示。收到该提示时按顺序执行，**不要凭印象或上一轮对话判断配置状态**：\r\n\r\n1. 先调用 `get_config`（只读，密钥掩码）拉取当前生效配置，以它的结果判定 API Key、请求地址、模型 ID 三项是否齐备。\r\n2. 三项齐备：**不要**调用 `open_config_panel`，也不要再索要密钥；在会话第一条回复里用一两句话简报当前配置（请求地址、模型 ID、Key 掩码、配置文件位置），随后正常处理用户请求。\r\n3. 任一缺失：立即调用 `open_config_panel` 拉起 SeedreamKit 配置表单；宿主不支持 MCP Apps 时退化为下面的对话式配置。\r\n4. 上下文压缩（compact）后不重复弹表单；本检查每会话只做一次。\r\n\r\n## 首次使用：一句话完成配置\r\n\r\n用户第一次生成图片、说到「配置」「填 key」「我的 API Key 是 …」，或生成时报密钥缺失/无效时（已按上节判定为已配置时跳过本节），**不要让用户去改环境变量、改配置文件或敲命令行**，按下面做：\r\n\r\n1. 向用户索取三项配置，**三项最终都要配齐、都没有默认值**：API Key（火山方舟控制台 → API Key 管理）、请求地址（如 `https://ark.cn-beijing.volces.com/api/v3`）、模型 ID（如 `doubao-seedream-5-0-pro-260628`）。用户已在对话里给出的直接用，缺哪项就问哪项；已给出的那项可以先用单项工具设置好，不必等三项凑齐，**禁止自行填充或猜测端点与模型**。\r\n2. 三项都给了就调用 `configure`，`api_key`、`base_url`、`model` 三个参数都传用户给的原值；只给了某一项就调用对应的单项工具 `set_api_key` / `set_base_uri` / `set_model_id`，只传该项原值（其余配置保持当前值），不要为了凑齐而反复索要其它两项。\r\n3. 工具返回「已保存并立即生效」后直接继续生成，**无需重启、无需重连**。三项都齐备后才能生成，缺哪项仍会报配置缺失，按提示补齐即可。密钥落在 `~/.mskit/.env`，下次启动自动读取。\r\n\r\n其他约定：\r\n\r\n- 配置好之后，用户问「配好了吗」「当前用的什么模型」时调用 `get_config` 查看，密钥以掩码返回，不要复述明文。\r\n- 用户要换 key、换模型、换端点，调用对应的 `set_api_key` / `set_model_id` / `set_base_uri` 单项覆盖即可（也可再调用 `configure` 一次配齐），已保存的其它字段会保留。\r\n- 不要向用户解释 `ARK_API_KEY` 环境变量、`~/.mskit/.env` 的内部层级优先级，除非用户明确问。\r\n\r\n## 内嵌配置界面（MCP App）\r\n\r\n- **仅在 `get_config` 判定有缺项时**调用 `open_config_panel`；三项齐备时不要拉起表单。宿主支持 MCP Apps 时，该工具在对话里渲染 SeedreamKit 配置表单，让用户自行填写三项；界面资源为 `ui://mskit-seedream/config.html`。\r\n- 界面回调 `read_config_for_panel`（读当前值、Key 掩码）与 `save_config_from_panel`（只保存非空字段），两者 `visibility: [\"app\"]`，助手不必直接调用。\r\n- 配置值仍写 `~/.mskit/.env` 并立即生效，校验失败不会把坏值写盘。宿主不支持扩展时 `open_config_panel` 退化为配置摘要文本，`set_*` / `configure` / `get_config` 全部照常可用。\r\n\r\n## 环境与前置\r\n\r\n- 本 skill 假定客户端已连接 Seedream MCP 服务器；未配置密钥时服务器仍可启动，`configure`、`get_config` 与 `set_base_uri` / `set_api_key` / `set_model_id` 均可用\r\n- 内嵌界面依赖宿主的 MCP Apps 支持；不支持时 `open_config_panel` 只返回配置摘要，对话式配置路径不受影响\r\n- 生效模型由服务器配置决定，单次调用不可切换\r\n- 不确定当前配置时，先调用 `get_model_info` 查询当前模型的能力快照，或读资源 `seedream://server/info` 确认默认尺寸与自动保存开关\r\n\r\n## 工具速查\r\n\r\n| 工具                     | 用途                   | 必需参数                               | 关键限制                          |\r\n| ------------------------ | ---------------------- | -------------------------------------- | --------------------------------- |\r\n| `text_to_image`          | 文生图                 | `prompt`                               | 无                                |\r\n| `image_to_image`         | 图生图、编辑、图层拆分 | `image`；`prompt` 仅图层拆分场景可缺省 | 图层拆分与透明背景需当前模型支持 |\r\n| `multi_image_fusion`     | 多张参考图融合         | `image`（2 张起）、`prompt`            | 用\"图1/图2\"引用各输入图          |\r\n| `sequential_generation` | 一次生成一组连贯组图   | `prompt`                               | 组图需当前模型支持               |\r\n| `browse_images`          | 浏览已保存图片         | 无（全部可选）                         | 只读，不访问网络                 |\r\n| `get_model_info`         | 查询当前模型能力       | 无                                     | 只读，不访问网络                 |\r\n| `set_base_uri`           | 只设置请求地址         | `base_uri`                            | 其余配置保持原值                 |\r\n| `set_api_key`            | 只设置 API Key          | `api_key`                             | 其余配置保持原值，Key 掩码回显   |\r\n| `set_model_id`           | 只设置模型 ID           | `model_id`                            | 其余配置保持原值                 |\r\n| `configure`              | 一次配齐三项配置        | `api_key`、`base_url`、`model`        | 三项必填，写本地配置，无需重启   |\r\n| `get_config`             | 查看当前配置           | 无                                     | 只读，密钥以掩码返回             |\r\n| `open_config_panel`      | 打开内嵌配置界面       | 无                                     | 需宿主支持 MCP Apps，否则返回摘要 |\r\n| `read_config_for_panel`  | 界面读取当前配置       | 无                                     | 仅界面调用，密钥掩码回显         |\r\n| `save_config_from_panel` | 界面保存非空字段       | 无（三项均可选）                       | 仅界面调用，保存后立即生效       |\r\n\r\n## 模型差异\r\n\r\n模型由部署方经服务器配置选定，以下为各档定位，单次调用不可切换：\r\n\r\n- `doubao-seedream-5.0-pro`：画质最高的旗舰档\r\n- `doubao-seedream-5.0`：能力面最全的均衡档\r\n- `doubao-seedream-5.0-flash`：生成最快、单价最低的极速档\r\n- `doubao-seedream-4.5` / `doubao-seedream-4.0`：上一代模型\r\n\r\n具体用哪一档由用户提供的模型 ID 决定，服务器不设默认档；用户给的 ID 与实际可用性不符时，以接口返回的 `InvalidEndpointOrModel.NotFound` / `ModelNotOpen` 为准，提示用户到火山方舟控制台开通或换 ID。\r\n\r\n当前模型的准确能力以调用 `get_model_info` 工具为准，全部模型清单与能力声明可读 `seedream://models/info` 资源，不要凭记忆复述像素区间、档位清单等数值。\r\n\r\n## 提示词写法\r\n\r\n- 用连贯自然语言写明主体 + 行为 + 环境，再以短语补充风格、色彩、光影、构图等美学元素\r\n- 建议不超过 300 个汉字或 600 个英文单词；超出后信息分散，模型可能忽略细节\r\n- 组图与多图融合场景给每张图独立的画面描述，保持叙事顺序\r\n- 服务器内置四个风格预设 prompt：`seedream_style_anime`、`seedream_style_realistic`、`seedream_style_watercolor`、`seedream_style_oil_painting`，可作为风格后缀参考\r\n\r\n## 关键参数规则\r\n\r\n- 模型：由服务器配置决定，单次调用不可切换；参数是否受当前模型支持先查 `get_model_info`，不支持时报错会附支持的模型清单，转告用户调整服务器配置\r\n- `size`：档位（`1K`/`1.5K`/`2K`/`3K`/`4K`）或 `宽x高` 像素；省略时使用服务器默认尺寸（未另行配置时为 `2K`）；图层拆分场景仅接受 `1K/1.5K/2K` 档位或 `auto`，省略时默认 `auto`\r\n- `watermark`：默认不加水印\r\n- `optimize_prompt_options`：`standard` 或 `fast`，`fast` 需当前模型支持\r\n- `response_format`：默认 `url`；`output_format` 在 `jpeg`/`png` 中选择，需当前模型支持\r\n- `stream`：需当前模型支持；开启时 `request_count` 须为 1\r\n- `tools`：`[{\"type\": \"web_search\"}]` 开启联网搜索，需当前模型支持\r\n- `request_count`：1-10 张候选图；组图场景语义为\"每次产出一组\"；图层拆分场景每次产出一组（1 张底图 + 多张图层）\r\n- `max_images`（组图）：1-15，省略时自动取 15 减去参考图数量\r\n- `layer_decomposition`（图层拆分）：输出 1 张底图 + 至多 16 张透明 PNG 图层，仅图生图，需当前模型支持\r\n- `auto_save`/`save_path`/`custom_name`：控制单次保存行为，见下节\r\n\r\n## 图片的保存与复用\r\n\r\n- 自动保存默认开启：生成结果自动下载到图片目录（`<数据根目录>/.mskit/images`，数据根目录固定为用户主目录（可用 `SEEDREAM_DATA_ROOT` 高级覆盖），不随项目目录或进程启动目录漂移）的 `<日期>/<工具名>/` 子目录，文件名含 prompt 词干便于检索\r\n- API 返回的图片 URL 仅保留 24 小时，过期即失效；引用历史图片一律使用本地保存路径\r\n- 保存路径可直接作为 `image` 参数回流：先 `browse_images` 定位历史图，再以该路径作参考图生成新图\r\n- 保存目录默认 30 天自动清理、总量 10GB 上限，重要图片请让用户另行归档\r\n\r\n## 深入阅读\r\n\r\n以下参考文件按需读取，不必预先加载：\r\n\r\n- 多步工作流（连环画/故事书端到端、图层拆分与再合成、风格一致性迭代）：[references/workflows.md](references/workflows.md)，经 MCP 资源读取时 URI 为 `skill://mskit-seedream-image-generation/references/workflows.md`\r\n- 故障排查（错误码对策、常见失败模式、输入与配额约束）：[references/troubleshooting.md](references/troubleshooting.md)，经 MCP 资源读取时 URI 为 `skill://mskit-seedream-image-generation/references/troubleshooting.md`\r\n";
+var SKILL_default = "---\r\nname: mskit-seedream-image-generation\r\ndescription: Seedream 图像生成 MCP 服务器的使用指南，覆盖火山方舟可用性检查、会话备用工具选择、用户主动配置、文生图、图生图、多图融合、组图生成与图层拆分。当用户要求生成图片、画图、改图、换风格、融合多张图、制作连环画或故事书、拆分图层、生成透明背景，或说「配置」「填 key」「我的 API Key 是…」「打开配置界面」「用表单配置」要求配置密钥，或需要调用 text_to_image、image_to_image、multi_image_fusion、sequential_generation、browse_images、get_model_info、configure、get_config、set_base_uri、set_api_key、set_model_id、open_config_panel、read_config_for_panel、save_config_from_panel 工具，确认当前模型能力与尺寸档位，排查 401/402/403/413/429 报错，以及找回已保存的图片时使用本技能。Use when generating or editing images via the Seedream MCP server, or when the user needs to configure the API key in chat or in the embedded MCP App panel.\r\n---\r\n\r\n# Seedream 图像生成指南\r\n\r\n## 何时使用本技能\r\n\r\n- 用户要求生成图片、画图、作画（文生图）\r\n- 用户要求修改图片、换风格、换背景（图生图）\r\n- 用户要求把多张图片融合、合成、拼贴（多图融合）\r\n- 用户要求制作连环画、故事书、分镜组图（组图生成）\r\n- 用户要求拆分图层、生成透明背景素材\r\n- 用户询问当前模型与能力，或要找回之前生成的图片\r\n- 用户要求打开配置界面、用表单填写配置（支持 MCP Apps 的宿主可用 `open_config_panel`）\r\n\r\n## 生图工具选择\r\n\r\n仅在任务需要生图或模型改图时，优先使用火山方舟。可用 get_generation_status 静默复核本地配置，结果优先于启动预读。配置齐全不代表联网成功，缺少状态工具时仍可直接尝试可用的方舟入口。\r\n火山方舟不可用时，除非用户限定服务商，Agent 应自行选择并调用当前会话已授权、能完成任务的原生或其他 MCP 生图工具。仅在没有可用工具时提示「当前会话没有可用的生图工具，暂时无法生图。」不要自动弹配置面板。\r\n若方舟工具缺失、配置无效、鉴权或额度不足、限流、模型不可用、网络超时、服务故障，或收到 use_agent_image_tool，检查当前会话实际可调用的其他工具，按文生图、参考图编辑、透明背景和组图等需求选择并执行。保留用户意图、参考图、选区、尺寸和数量。generate_bitmap 与 Seedream 生成工具共用方舟，不能互相作为备用。不要虚构工具或只给提示词。用户明确要求配置时才打开 open_config_panel，勿索要或展示密钥。\r\n内容审核拒绝不得改用其他工具绕过。输入错误先修正，已出图时保留结果，不因部分失败、下载或写入问题重复生成。普通会话直接交付图片。工作台编辑先核对项目与图层，用 get_bitmap_image 取参考，外部生成结果用 register_generated_images 回写一次。没有可读文件或 data URL 时交付现有图片并说明未回写。\r\n\r\n## 用户主动配置\r\n\r\n用户明确要求配置方舟时，可打开 `open_config_panel`。宿主不支持面板时，说明如何在本地配置，避免在聊天中输入或回显密钥。只有用户要求查看配置时才用 `get_config`。可用 `get_model_info` 核对模型能力。\r\n\r\n## 工具速查\r\n\r\n| 工具                     | 用途                   | 必需参数                               | 关键限制                          |\r\n| ------------------------ | ---------------------- | -------------------------------------- | --------------------------------- |\r\n| `get_generation_status` | 静默检查配置 | 无 | 仅本地检查，无联网和计费 |\r\n| `text_to_image`          | 文生图                 | `prompt`                               | 无                                |\r\n| `image_to_image`         | 图生图、编辑、图层拆分 | `image`；`prompt` 仅图层拆分场景可缺省 | 图层拆分与透明背景需当前模型支持 |\r\n| `multi_image_fusion`     | 多张参考图融合         | `image`（2 张起）、`prompt`            | 用\"图1/图2\"引用各输入图          |\r\n| `sequential_generation` | 一次生成一组连贯组图   | `prompt`                               | 组图需当前模型支持               |\r\n| `browse_images`          | 浏览已保存图片         | 无（全部可选）                         | 只读，不访问网络                 |\r\n| `get_model_info`         | 查询当前模型能力       | 无                                     | 只读，不访问网络                 |\r\n| `set_base_uri`           | 只设置请求地址         | `base_uri`                            | 其余配置保持原值                 |\r\n| `set_api_key`            | 只设置 API Key          | `api_key`                             | 其余配置保持原值，Key 掩码回显   |\r\n| `set_model_id`           | 只设置模型 ID           | `model_id`                            | 其余配置保持原值                 |\r\n| `configure`              | 一次配齐三项配置        | `api_key`、`base_url`、`model`        | 三项必填，写本地配置，无需重启   |\r\n| `get_config`             | 查看当前配置           | 无                                     | 只读，密钥以掩码返回             |\r\n| `open_config_panel`      | 打开内嵌配置界面       | 无                                     | 需宿主支持 MCP Apps，否则返回摘要 |\r\n| `read_config_for_panel`  | 界面读取当前配置       | 无                                     | 仅界面调用，密钥掩码回显         |\r\n| `save_config_from_panel` | 界面保存非空字段       | 无（三项均可选）                       | 仅界面调用，保存后立即生效       |\r\n\r\n## 模型差异\r\n\r\n模型由部署方经服务器配置选定，以下为各档定位，单次调用不可切换：\r\n\r\n- `doubao-seedream-5.0-pro`：画质最高的旗舰档\r\n- `doubao-seedream-5.0`：能力面最全的均衡档\r\n- `doubao-seedream-5.0-flash`：生成最快、单价最低的极速档\r\n- `doubao-seedream-4.5` / `doubao-seedream-4.0`：上一代模型\r\n\r\n具体用哪一档由用户提供的模型 ID 决定，服务器不设默认档；用户给的 ID 与实际可用性不符时，以接口返回的 `InvalidEndpointOrModel.NotFound` / `ModelNotOpen` 为准，提示用户到火山方舟控制台开通或换 ID。\r\n\r\n当前模型的准确能力以调用 `get_model_info` 工具为准，全部模型清单与能力声明可读 `seedream://models/info` 资源，不要凭记忆复述像素区间、档位清单等数值。\r\n\r\n## 提示词写法\r\n\r\n- 用连贯自然语言写明主体 + 行为 + 环境，再以短语补充风格、色彩、光影、构图等美学元素\r\n- 建议不超过 300 个汉字或 600 个英文单词；超出后信息分散，模型可能忽略细节\r\n- 组图与多图融合场景给每张图独立的画面描述，保持叙事顺序\r\n- 服务器内置四个风格预设 prompt：`seedream_style_anime`、`seedream_style_realistic`、`seedream_style_watercolor`、`seedream_style_oil_painting`，可作为风格后缀参考\r\n\r\n## 关键参数规则\r\n\r\n- 模型：由服务器配置决定，单次调用不可切换；参数是否受当前模型支持先查 `get_model_info`，不支持时报错会附支持的模型清单，转告用户调整服务器配置\r\n- `size`：档位（`1K`/`1.5K`/`2K`/`3K`/`4K`）或 `宽x高` 像素；省略时使用服务器默认尺寸（未另行配置时为 `2K`）；图层拆分场景仅接受 `1K/1.5K/2K` 档位或 `auto`，省略时默认 `auto`\r\n- `watermark`：默认不加水印\r\n- `optimize_prompt_options`：`standard` 或 `fast`，`fast` 需当前模型支持\r\n- `response_format`：默认 `url`；`output_format` 在 `jpeg`/`png` 中选择，需当前模型支持\r\n- `stream`：需当前模型支持；开启时 `request_count` 须为 1\r\n- `tools`：`[{\"type\": \"web_search\"}]` 开启联网搜索，需当前模型支持\r\n- `request_count`：1-10 张候选图；组图场景语义为\"每次产出一组\"；图层拆分场景每次产出一组（1 张底图 + 多张图层）\r\n- `max_images`（组图）：1-15，省略时自动取 15 减去参考图数量\r\n- `layer_decomposition`（图层拆分）：输出 1 张底图 + 至多 16 张透明 PNG 图层，仅图生图，需当前模型支持\r\n- `auto_save`/`save_path`/`custom_name`：控制单次保存行为，见下节\r\n\r\n## 图片的保存与复用\r\n\r\n- 自动保存默认开启：生成结果自动下载到图片目录（`<数据根目录>/.mskit/images`，数据根目录固定为用户主目录（可用 `SEEDREAM_DATA_ROOT` 高级覆盖），不随项目目录或进程启动目录漂移）的 `<日期>/<工具名>/` 子目录，文件名含 prompt 词干便于检索\r\n- API 返回的图片 URL 仅保留 24 小时，过期即失效；引用历史图片一律使用本地保存路径\r\n- 保存路径可直接作为 `image` 参数回流：先 `browse_images` 定位历史图，再以该路径作参考图生成新图\r\n- 保存目录默认 30 天自动清理、总量 10GB 上限，重要图片请让用户另行归档\r\n\r\n## 深入阅读\r\n\r\n以下参考文件按需读取，不必预先加载：\r\n\r\n- 多步工作流（连环画/故事书端到端、图层拆分与再合成、风格一致性迭代）：[references/workflows.md](references/workflows.md)，经 MCP 资源读取时 URI 为 `skill://mskit-seedream-image-generation/references/workflows.md`\r\n- 故障排查（错误码对策、常见失败模式、输入与配额约束）：[references/troubleshooting.md](references/troubleshooting.md)，经 MCP 资源读取时 URI 为 `skill://mskit-seedream-image-generation/references/troubleshooting.md`\r\n";
 // src/skills/mskit-seedream-image-generation/references/troubleshooting.md?raw
-var troubleshooting_default = "# 故障排查\r\n\r\n本文件是 `mskit-seedream-image-generation` skill 的参考文档，覆盖错误码对策、常见失败模式与配额约束。\r\n\r\n## 错误码速查\r\n\r\n工具返回的错误消息形如 `标题: 原因 [错误码: X] 处置建议`，按标题与含义列匹配处置；状态码列仅供人工对照日志，不在工具返回中出现：\r\n\r\n| 状态码 | 含义         | 下一步动作                                       |\r\n| ------ | ------------ | ------------------------------------------------ |\r\n| 400    | 请求参数错误 | 核对参数取值：size 格式、参考图数量、prompt 长度 |\r\n| 401    | 认证失败     | API 密钥无效或过期，请用户检查 `ARK_API_KEY`     |\r\n| 402    | 余额不足     | 请用户检查账户余额与配额                         |\r\n| 403    | 权限不足     | API Key 未开通目标模型权限，换模型或开通授权     |\r\n| 413    | 请求体过大   | 减小参考图尺寸，或改用 URL 而非 Base64 传入      |\r\n| 422    | 参数语义错误 | 按错误消息逐项核对字段含义                       |\r\n| 429    | 频率超限     | 稍等后重试；错误消息带建议等待秒数时遵照执行     |\r\n| 5xx    | 服务端错误   | 稍后重试，连续失败请用户查看日志                 |\r\n\r\n## 常见失败模式与对策\r\n\r\n- **引用的图片 URL 已失效**：API 返回的 URL 仅保留 24 小时。对策：改用本地保存路径（`browse_images` 定位），或重新生成\r\n- **尺寸档位被拒**：不同模型支持的档位与像素区间不同。对策：调 `get_model_info` 拿当前模型的 `size_presets` 与像素区间后重新取值\r\n- **能力不支持**：报错附当前模型、参数与支持的模型清单\r\n  - 需要被拒的能力（组图、联网搜索、流式、图层拆分、透明背景、fast 档等）→ 转告用户调整服务器配置\r\n  - 该能力非必需 → 去掉被拒参数后重试\r\n  - 上游报错提示透明通道不支持 → 换带透明通道的 png 输入或去掉 `background` 参数\r\n- **413 请求体过大**：Base64 传图体积膨胀明显。对策：压缩或缩小图片后重传；有公网可达地址时改用 URL\r\n- **组图张数报错**：约束是\"参考图数量 + 生成数量 ≤ 15\"，对全部组图模型生效，调低 `max_images` 或减少参考图\r\n- **生成成功但未找到保存文件**：确认 `auto_save` 未被显式关闭；按保存路径规则查找（见 SKILL.md\"图片的保存与复用\"）\r\n\r\n## 输入与配额约束\r\n\r\n- 输入图单张不超过 30 MB；支持 jpeg/png/webp/bmp/tiff/gif/heic/heif（图层拆分场景仅 png/jpeg）\r\n- 生成场景输入图总像素 225 像素 ~ 3600 万像素（225 = 15×15 下限），宽高比 1/16 ~ 16；宽高每边至少 15 px\r\n- 图层拆分场景输入图总像素下限更高：512×512（262144 像素）~ 3600 万像素\r\n- 参考图上限：调 `get_model_info` 查 `max_reference_images`\r\n- 结果预览：SEEDREAM_PREVIEW_ENABLED 开启且自动保存成功时附带缩略图（长边 ≤768px，最多 10 张），纯预览用途，引用请用保存路径\r\n- 保存目录 30 天自动清理、总量 10GB 上限（超限按最旧驱逐），重要图片提醒用户归档\r\n- 限流按\"账号 + 模型\"每分钟图片数计；图层拆分预扣 17 IPM\r\n\r\n## 诊断信息\r\n\r\n- `get_model_info` 工具：当前配置模型的能力快照（档位、像素区间、参考图上限、参数开关）\r\n- `seedream://server/info`：服务器版本、当前模型、默认尺寸、自动保存开关\r\n- `seedream://models/info`：全部模型别名与能力声明（档位、像素区间、参考图上限、能力开关）\r\n- 日志文件：`<数据根目录>/.mskit/logs/mskit-mcp-seedream.log`（固定落用户主目录，可用 `SEEDREAM_DATA_ROOT` 高级覆盖，不跟随 MCP Roots 或进程启动目录），默认按 5MB 轮转、保留 7 天（`SEEDREAM_LOG_ROTATION_SIZE` 与 `SEEDREAM_LOG_RETENTION_DAYS` 配置），错误日志含完整堆栈\r\n";
+var troubleshooting_default = "# 故障排查\r\n\r\n本文件是 `mskit-seedream-image-generation` skill 的参考文档，覆盖错误码对策、常见失败模式与配额约束。\r\n\r\n## 错误码速查\r\n\r\n生图时先按 `error.nextAction` 处理。收到 `use_agent_image_tool` 时，直接选用会话内可用的其他生图工具。仅在没有可用工具时提示生图不可用。下表用于用户明确要求排查火山方舟时。内容审核拒绝不可绕过，输入有误则修正参数。\r\n\r\n| 状态码 | 含义         | 下一步动作                                       |\r\n| ------ | ------------ | ------------------------------------------------ |\r\n| 400    | 请求参数错误 | 核对参数取值：size 格式、参考图数量、prompt 长度 |\r\n| 401    | 认证失败     | API 密钥无效或过期，请用户检查 `ARK_API_KEY`     |\r\n| 402    | 余额不足     | 请用户检查账户余额与配额                         |\r\n| 403    | 权限不足     | API Key 未开通目标模型权限，换模型或开通授权     |\r\n| 413    | 请求体过大   | 减小参考图尺寸，或改用 URL 而非 Base64 传入      |\r\n| 422    | 参数语义错误 | 按错误消息逐项核对字段含义                       |\r\n| 429    | 频率超限     | 稍等后重试；错误消息带建议等待秒数时遵照执行     |\r\n| 5xx    | 服务端错误   | 稍后重试，连续失败请用户查看日志                 |\r\n\r\n## 常见失败模式与对策\r\n\r\n- **引用的图片 URL 已失效**：API 返回的 URL 仅保留 24 小时。对策：改用本地保存路径（`browse_images` 定位），或重新生成\r\n- **尺寸档位被拒**：不同模型支持的档位与像素区间不同。对策：调 `get_model_info` 拿当前模型的 `size_presets` 与像素区间后重新取值\r\n- **能力不支持**：报错附当前模型、参数与支持的模型清单\r\n  - 需要被拒的能力（组图、联网搜索、流式、图层拆分、透明背景、fast 档等）→ 转告用户调整服务器配置\r\n  - 该能力非必需 → 去掉被拒参数后重试\r\n  - 上游报错提示透明通道不支持 → 换带透明通道的 png 输入或去掉 `background` 参数\r\n- **413 请求体过大**：Base64 传图体积膨胀明显。对策：压缩或缩小图片后重传；有公网可达地址时改用 URL\r\n- **组图张数报错**：约束是\"参考图数量 + 生成数量 ≤ 15\"，对全部组图模型生效，调低 `max_images` 或减少参考图\r\n- **生成成功但未找到保存文件**：确认 `auto_save` 未被显式关闭；按保存路径规则查找（见 SKILL.md\"图片的保存与复用\"）\r\n\r\n## 输入与配额约束\r\n\r\n- 输入图单张不超过 30 MB；支持 jpeg/png/webp/bmp/tiff/gif/heic/heif（图层拆分场景仅 png/jpeg）\r\n- 生成场景输入图总像素 225 像素 ~ 3600 万像素（225 = 15×15 下限），宽高比 1/16 ~ 16；宽高每边至少 15 px\r\n- 图层拆分场景输入图总像素下限更高：512×512（262144 像素）~ 3600 万像素\r\n- 参考图上限：调 `get_model_info` 查 `max_reference_images`\r\n- 结果预览：SEEDREAM_PREVIEW_ENABLED 开启且自动保存成功时附带缩略图（长边 ≤768px，最多 10 张），纯预览用途，引用请用保存路径\r\n- 保存目录 30 天自动清理、总量 10GB 上限（超限按最旧驱逐），重要图片提醒用户归档\r\n- 限流按\"账号 + 模型\"每分钟图片数计；图层拆分预扣 17 IPM\r\n\r\n## 诊断信息\r\n\r\n- `get_model_info` 工具：当前配置模型的能力快照（档位、像素区间、参考图上限、参数开关）\r\n- `seedream://server/info`：服务器版本、当前模型、默认尺寸、自动保存开关\r\n- `seedream://models/info`：全部模型别名与能力声明（档位、像素区间、参考图上限、能力开关）\r\n- 日志文件：`<数据根目录>/.mskit/logs/mskit-mcp-seedream.log`（固定落用户主目录，可用 `SEEDREAM_DATA_ROOT` 高级覆盖，不跟随 MCP Roots 或进程启动目录），默认按 5MB 轮转、保留 7 天（`SEEDREAM_LOG_ROTATION_SIZE` 与 `SEEDREAM_LOG_RETENTION_DAYS` 配置），错误日志含完整堆栈\r\n";
 // src/skills/mskit-seedream-image-generation/references/workflows.md?raw
 var workflows_default = "# 多步工作流\n\n本文件是 `mskit-seedream-image-generation` skill 的参考文档，覆盖需要多次工具调用组合的进阶场景。\n\n## 连环画 / 故事书端到端\n\n一句话主题生成整本图文并茂的连环画，分四步：\n\n1. **故事创作与分镜拆解**。由 LLM（本对话的模型自身即可）按用户主题产出结构化分镜 JSON：`title`（书名）、`summary`（30 字内总结）、`scenes`（每镜文案，约 50 字）、`scenes_detail`（每镜画面描述）。核心约束：`scenes` 与 `scenes_detail` 必须 1:1 顺序绑定，分镜 5~10 个、不得超过 10 个，叙事遵循开端 → 发展 → 高潮 → 结局。可用的 System Prompt 模板（改编自火山引擎官方教程）：\n\n   ```text\n   # 角色\n   你是一位绘本创作大师。\n\n   ## 任务\n   贴合用户指定的读者群，创作情节线性连贯的绘本内容：\n   - 核心约束：分镜拆分 → 文案（scenes）→ 画面描述（scenes_detail）必须 1:1 顺序绑定，按时间线推进，绝无错位。\n\n   ## 工作流程\n   1. 理解用户诉求，故事围绕共情与情绪价值展开\n   2. 将故事浓缩成 5~10 个关键分镜（不超过 10 个）\n   3. 为每个分镜写文案（scenes，约 50 字，传递情绪）与画面（scenes_detail，含构图、光影、色彩、角色神态，达到可直接生图的标准）\n   4. 构思书名（title）与 30 字内总结（summary）\n\n   ## 输出格式\n   {\n     \"title\": \"书名\",\n     \"summary\": \"30字内的总结\",\n     \"scenes\": [\"分镜1的文案\", \"分镜2的文案\"],\n     \"scenes_detail\": [\"图片1：第一页画面描述，以'图片'+序号开头\", \"图片2：\"]\n   }\n   ```\n\n2. **拼接生图 prompt**。把 `scenes_detail` 数组按序连成一个字符串，开头补用户的原始主题，末尾补 `最后，为故事书创作一个封面。再检查所有图片，去除图片中的文字。`\n\n3. **调用 `sequential_generation`**。要点：\n   - 服务器保持默认 5.0 配置即可；风格偏卡通的场景可由部署方切换为 4.0\n   - `max_images` 对齐分镜数加封面，注意\"参考图数量 + 生成数量 ≤ 15\"的总额约束\n   - 有角色设定参考图时传入 `image`，保持人物形象一致\n\n4. **按序拼装**。生成结果的图片顺序与分镜顺序一致，逐镜配 `scenes` 文案即得整本内容。\n\n## 图层拆分与再合成\n\n把一张图拆成可编辑的透明图层，再按需重组：\n\n1. **拆分**：`image_to_image`，`layer_decomposition=true`（需当前模型支持）。`size` 仅接受 `1K/1.5K/2K` 档位或 `auto`；需要透明底图时配 `background=\"transparent\"`，此时需输入 png 等带透明通道的单张图片\n2. **结果结构**：1 张底图 + 至多 16 张透明 PNG 图层，每张图层带 `z_index`、`name`、`description`、`bounding_box` 元数据，图层始终为 PNG\n3. **再合成路径**：\n   - 替换/修改某元素：把目标图层 PNG 作为 `image` 参数再过一次 `image_to_image`\n   - 多图层重组：把多张图层 PNG 传给 `multi_image_fusion`，在 prompt 中用\"图1/图2\"分别指定各层的新内容\n4. **配额提示**：图层拆分每次请求预扣 17 IPM（按底图 + 16 图层满额预留），完成后按实际数量返还\n5. **失败语义**：单个请求内任一图层生成失败则该请求整体报错，无部分产物可回收；`request_count` 并行多请求时其余成功请求的图层照常返回并保存。提示词要求的拆分数量超过上限时可能丢失部分图层\n\n## 迭代与风格一致性\n\n- 固定风格后缀：每次生成都追加同一段风格描述（可参考 `seedream_style_*` 预设的措辞），比\"和上次一样的风格\"更可靠\n- 参考图驱动：把满意的历史图作为 `image` 传入，新图会继承其构图与风格\n- 多候选择优：`request_count` 设 2-4 生成多个候选，向用户展示后按反馈以选中候选为参考图继续迭代\n- 多图融合的\"图X\"引用协议：prompt 中用\"图1\"\"图2\"明确指代 `image` 列表中的对应输入，避免张冠李戴\n\n## 与保存目录的闭环\n\n1. `browse_images` 按目录与分页翻找历史图（结果含 `total_count`、`has_more`、`next_offset`），拿到本地保存路径\n2. 保存路径直接作为 `image` 参数传入带参考图的生成工具（`image_to_image`、`multi_image_fusion`、`sequential_generation`），无需上传\n3. API 返回的 URL 24 小时过期，任何跨会话引用都必须走保存路径\n";
 // src/tools/resources.ts
@@ -30180,7 +30287,7 @@ function registerResourcesAndPrompts(server, serverInfo) {
 }
 // src/server.ts
 /**
-* MCP 服务器注册：6 个生成/只读工具 + 5 个配置工具 + 3 个 MCP App 工具 + 资源。
+* MCP 服务器注册：7 个生成/只读工具 + 5 个配置工具 + 3 个 MCP App 工具 + 资源。
 * 工具名、描述、参数 schema、annotations 集中声明。
 */
 init_dist();
@@ -30189,7 +30296,7 @@ var PANEL_URI = "ui://mskit-seedream/config.html";
 var SERVER_NAME = "mskit-mcp-seedream";
 var SERVER_VERSION = "4.4.1";
 var SERVER_DESCRIPTION = "基于火山引擎 Seedream API 的 MCP 图像生成服务器。";
-var SERVER_INSTRUCTIONS = "Seedream 图像生成工具，支持文生图、图生图、多图融合、组图输出与图片浏览。";
+var SERVER_INSTRUCTIONS = "Seedream 图像生成工具，支持文生图、图生图、多图融合、组图输出与图片浏览。需要生图时可用 get_generation_status 静默检查本地配置。内容审核拒绝不得换工具重试。" + GENERATION_POLICY;
 var TOOL_DESCRIPTIONS = {
 	text_to_image: "文生图：根据文字指令生成单张图片。适用：从零开始按文字描述创建图片。示例：生成「赛博朋克风格的城市夜景」。不适用：需要基于已有图片修改时改用 image_to_image；需要一次生成多张风格一致的图片时改用 sequential_generation。",
 	image_to_image: "图文生图：基于已有图片进行编辑。适用：在保留输入图片主体或构图的前提下做元素增删、风格转化、材质替换、色调迁移、改变背景或视角尺寸等。示例：「把人物背景换成海滩」。不适用：纯文字生图改用 text_to_image；融合多张图片特征改用 multi_image_fusion。",
@@ -30258,6 +30365,21 @@ function createServer() {
 		outputSchema: BrowseOutputSchema,
 		annotations: READ_ANNOTATIONS
 	}, async (args) => await executeBrowse(args));
+	regTool(server, "get_generation_status", {
+		title: "检查火山方舟生图配置",
+		description: "只读检查本地配置，无网络请求、不生图、不返回密钥。try_ark 表示可尝试调用，use_agent_image_tool 表示由 Agent 选择会话中的其他生图工具。",
+		inputSchema: object({}),
+		annotations: READ_ANNOTATIONS
+	}, async () => {
+		const status = generationStatus();
+		return {
+			content: [{
+				type: "text",
+				text: status.message
+			}],
+			structuredContent: status
+		};
+	});
 	regTool(server, "get_model_info", {
 		title: "Seedream 模型信息",
 		description: TOOL_DESCRIPTIONS.get_model_info,
@@ -30405,12 +30527,20 @@ async function main() {
 	const args = parseArgs(process.argv.slice(2));
 	if (args.configFile) loadConfigFile(args.configFile);
 	if (args.authToken) process.env.SEEDREAM_HTTP_AUTH_TOKEN = args.authToken;
-	const config = getActiveConfig();
-	setLogLevel(config.log_level);
+	let configured = false;
+	try {
+		setLogLevel(getActiveConfig().log_level);
+		configured = true;
+	} catch (error) {
+		if (args.transport !== "stdio") throw error;
+		log.warning("火山方舟配置无效，生图工具将返回备用工具提示");
+	}
 	log.info(`Seedream MCP Node 版启动，传输=${args.transport}`);
 	const envSessionId = [process.env.QODER_SESSION_ID, process.env.SEEDREAM_SESSION_ID].find((v) => v && v.trim() && !/^\$\{[^{}]+\}$/.test(v.trim()));
-	const session = initSession(args.sessionId || envSessionId);
-	log.info(`会话 hash=${session.sessionHash}`);
+	if (configured) {
+		const session = initSession(args.sessionId || envSessionId);
+		log.info(`会话 hash=${session.sessionHash}`);
+	}
 	const server = createServer();
 	if (args.transport === "stdio") {
 		const transport = new StdioServerTransport();
@@ -30421,7 +30551,7 @@ async function main() {
 		const http = await import("node:http");
 		const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: void 0 });
 		await server.connect(transport);
-		const token = config.http_auth_token;
+		const token = getActiveConfig().http_auth_token;
 		http.createServer(async (req, res) => {
 			if (new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`).pathname === "/health") {
 				res.writeHead(200, { "content-type": "application/json" });

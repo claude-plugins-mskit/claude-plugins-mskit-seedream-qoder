@@ -27,7 +27,7 @@ export async function loadSeedreamDeps() {
   if (cached) return cached;
   const dir = modulesDir();
   const load = (rel) => import(pathToFileURL(path.join(dir, rel)).href);
-  const [cfg, client] = await Promise.all([load("config/config.js"), load("client/http.js")]);
-  cached = { getActiveConfig: cfg.getActiveConfig, SeedreamClient: client.SeedreamClient };
+  const [cfg, client, routing] = await Promise.all([load("config/config.js"), load("client/http.js"), load("utils/core/routing.js")]);
+  cached = { routing, getActiveConfig: cfg.getActiveConfig, SeedreamClient: client.SeedreamClient };
   return cached;
 }

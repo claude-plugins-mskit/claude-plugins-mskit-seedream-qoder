@@ -25,19 +25,28 @@ try{
   for(const p of [a,b,c])mkdirSync(p);
   const ui=client("one"),agent=client("one"),other=client("two");
   const open=(rpc,directory)=>rpc("bitmap_workspace",{action:"open",directory});
+  const create=(rpc,directory)=>rpc("bitmap_workspace",{action:"create",directory});
   const get=rpc=>rpc("get_bitmap_state");
   assert.equal((await ui("open_bitmap_workbench")).requiresFolder,true);
   await assert.rejects(ui("manage_bitmap_project",{action:"create",name:"x",width:10,height:10}));
+  // 打开空文件夹必须失败，且不能写入项目文件
+  await assert.rejects(open(ui,a),/seedream\.project\.json/);
+  assert.ok(!existsSync(join(a,"seedream.project.json")));
+  // 新建项目拒绝非空文件夹，且不污染目录
+  writeFileSync(join(c,"keep.txt"),"keep");
+  await assert.rejects(create(ui,c),/文件夹不为空/);
+  assert.ok(!existsSync(join(c,"seedream.project.json")));
+  rmSync(join(c,"keep.txt"));
   const sid="auto-discovery",sessionDir=join(home,".mskit","seedream",createHash("sha256").update(sid).digest("hex"));
   mkdirSync(sessionDir,{recursive:true});
   const fresh=client(sid);
   assert.equal((await get(fresh)).requiresFolder,true);
   assert.ok(!existsSync(join(sessionDir,"seedream.project.json")));
-  await open(client("seed"),sessionDir);
+  await create(client("seed"),sessionDir);
   const found=await fresh("open_bitmap_workbench");
   assert.equal(found.workingDirectory,sessionDir);
   assert.equal(found.documents.length,1);
-  const first=await open(ui,a);
+  const first=await create(ui,a);
   assert.equal(first.created,true);
   assert.equal((await agent("open_bitmap_workbench")).workingDirectory,a);
   assert.equal(first.documents.length,1);
@@ -52,7 +61,7 @@ try{
   await ui("add_vector_element",{index:2,element:{type:"ellipse",cx:80,cy:60,rx:20,ry:12,fill:"#0000ff"}});
   const meta=JSON.parse(readFileSync(first.projectFile,"utf8"));
   assert.equal(meta.documents.length,2);
-  assert.equal((await open(ui,b)).documents.length,1);
+  assert.equal((await create(ui,b)).documents.length,1);
   await assert.rejects(agent("set_layer_properties",{index:0,sessionHash:first.sessionHash,opacity:1}));
   assert.equal((await get(agent)).workingDirectory,b);
   const restored=await open(other,a);

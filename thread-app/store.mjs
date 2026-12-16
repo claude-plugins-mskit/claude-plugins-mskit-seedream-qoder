@@ -14,6 +14,7 @@ import { execFileSync } from "node:child_process";
 import {
   parseVectorModel, vectorSvgText, describeElement, elementBBox, findElement,
   elementIndex, missingSnapshots, makeElement, updateElement, moveElement, removeElement,
+  booleanCombine, scaleElementGeometry, rotateElement, elementCenter, nextElementId,
 } from "./vector.mjs";
 
 const DATA_DIR = ".mskit";
@@ -139,17 +140,18 @@ const MIME_BY_EXT = {
 const MAX_INLINE_BYTES = 12 * 1024 * 1024;
 
 // 24 KiB is divisible by three, so successive base64 chunks concatenate directly.
-export function bitmapChunk({ sessionHash, index, offset = 0, stamp, original = false }) {
+export function bitmapChunk({ sessionHash, index, offset = 0, stamp, original = false, brushBase = false }) {
   const { dir, reg } = readRegistry(sessionHash);
   const img = reg?.images?.[index];
   if (!Number.isSafeInteger(index) || index < 0 || !img || img.archived || (!original && img.format === "svg"))
     throw new Error("无效的位图图层");
   const file = path.basename(String(img.file_name || img.relative_path || ""));
-  if(original && (!/^[0-9a-f]{64}$/.test(stamp) || stamp!==img.effects?.original?.asset)) throw Error("智能对象原件不可用");
-  const fd = fs.openSync(original ? path.join(path.dirname(seedreamRoot()),"seedream-projects","objects",stamp) : path.join(dir, file), "r");
+  const archived=brushBase||original;
+  if(archived && (!/^[0-9a-f]{64}$/.test(stamp) || stamp!==img.effects?.[brushBase?"brushBase":"original"]?.asset)) throw Error("底图或智能对象原件不可用");
+  const fd = fs.openSync(archived ? path.join(path.dirname(seedreamRoot()),"seedream-projects","objects",stamp) : path.join(dir, file), "r");
   try {
     const stat = fs.fstatSync(fd);
-    if (!original && stamp !== pixelStamp(stat)) throw new Error("图片已更新，请刷新");
+    if (!archived && stamp !== pixelStamp(stat)) throw new Error("图片已更新，请刷新");
     if (!Number.isSafeInteger(offset) || offset < 0 || offset >= stat.size || offset % 24576)
       throw new Error("无效的分块位置");
     const buf = Buffer.alloc(Math.min(24576, stat.size - offset));
@@ -388,7 +390,7 @@ export function buildDocuments(layers, viewState) {
     const order = Array.isArray(viewState?.order) ? viewState.order : null;
     const rank = (l) => order ? (order.indexOf(l.index) < 0 ? 100000 + l.groupIndex : order.indexOf(l.index)) : l.groupIndex;
     const ordered = [...group].sort((a, b) => rank(a) - rank(b));
-    const first = ordered[0];
+    const first = ordered.find(l=>!l.effects?.stackAdjustment) || ordered[0];
     const label = first.prompt ? String(first.prompt).slice(0, 18) : first.name;
     docs.push({
       id: `stack-${groupId}`,
@@ -700,6 +702,111 @@ export function downloadsDirs() {
     try { if (fs.statSync(abs).isDirectory()) dirs.push(abs); } catch { /* 不存在就跳过 */ }
   }
   return dirs;
+}
+
+// 每个上传仅保留临时文件和传输进度。文件完整后才在下载目录发布最终文件名。
+const exportUploads = new Map();
+const maxExportBytes = 256 * 1024 * 1024;
+
+function discardExport(job) {
+  clearTimeout(job.timer);
+  exportUploads.delete(job.id);
+  if (job.fd != null) {
+    try { fs.closeSync(job.fd); } catch {}
+  }
+  try { fs.unlinkSync(job.tmp); } catch {}
+}
+process.once("exit", () => {
+  for (const job of exportUploads.values()) discardExport(job);
+});
+
+function publishExport(job) {
+  const { dir, mime, fileName, tmp, total, fd, targetPath } = job;
+  fs.fsyncSync(fd);
+  const bytes = fs.fstatSync(fd).size;
+  if (bytes !== total) throw new Error("导出文件大小校验失败");
+  const head = Buffer.alloc(12), tail = Buffer.alloc(12);
+  if (bytes < 12 || fs.readSync(fd, head, 0, 12, 0) !== 12 ||
+      fs.readSync(fd, tail, 0, 12, bytes - 12) !== 12 || sniffMime(head) !== mime ||
+      (mime === "image/png" && tail.toString("hex") !== "0000000049454e44ae426082") ||
+      (mime === "image/jpeg" && tail.readUInt16BE(10) !== 0xffd9) ||
+      (mime === "image/webp" && head.readUInt32LE(4) + 8 !== bytes))
+    throw new Error("图片格式不符或数据不完整");
+  fs.closeSync(fd);
+  job.fd = null;
+  if (targetPath) {
+    fs.renameSync(tmp, targetPath);
+    if (fs.statSync(targetPath).size !== bytes) throw new Error("导出文件大小校验失败");
+    return { saved: true, filePath: targetPath, fileName: path.basename(targetPath), directory: path.dirname(targetPath), bytes, mime };
+  }
+  const ext = mime === "image/png" ? ".png" : mime === "image/jpeg" ? ".jpg" : ".webp";
+  const base = String(fileName || "export").replace(/[\\/:*?"<>|\x00-\x1f]/g, "_").trim()
+    .replace(/\.(png|jpe?g|webp)$/i, "").slice(0, 120) || "export";
+  for (let i = 0; i < 1000; i++) {
+    const target = path.join(dir, base + (i ? " (" + i + ")" : "") + ext);
+    try {
+      // 硬链接一次性公开已写完的文件，并拒绝覆盖并发生成的同名文件。
+      try { fs.linkSync(tmp, target); }
+      catch (e) {
+        if (!["EPERM", "ENOTSUP", "ENOSYS", "EOPNOTSUPP"].includes(e.code)) throw e;
+        fs.copyFileSync(tmp, target, fs.constants.COPYFILE_EXCL);
+      }
+    } catch (e) {
+      if (e.code === "EEXIST") continue;
+      throw e;
+    }
+    if (fs.statSync(target).size !== bytes) throw new Error("导出文件大小校验失败");
+    return { saved: true, filePath: target, fileName: path.basename(target), directory: dir, bytes, mime };
+  }
+  throw new Error("同名文件过多，请修改导出文件名");
+}
+
+export function saveExportImage(fileName, dataUrl, { uploadId, offset, totalBytes, sessionHash, targetPath } = {}) {
+  const m = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=\s]+)$/.exec(String(dataUrl || ""));
+  if (!m) throw new Error("导出数据必须是 PNG / JPEG / WebP 的 data URL");
+  const buf = Buffer.from(m[2], "base64");
+  if (!buf.length) throw new Error("导出数据为空，未生成文件");
+  const chunked = uploadId !== undefined || offset !== undefined || totalBytes !== undefined;
+  if (!chunked) {
+    // 兼容原有单次调用。
+    uploadId = randomUUID();
+    offset = 0;
+    totalBytes = buf.length;
+  }
+  if (typeof uploadId !== "string" || !/^[a-zA-Z0-9-]{8,80}$/.test(uploadId) ||
+      !Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(totalBytes) ||
+      totalBytes > maxExportBytes || offset + buf.length > totalBytes ||
+      (chunked && buf.length > 96 * 1024))
+    throw new Error("导出分块无效或图片超过 256 MB");
+  if (targetPath !== undefined && (typeof targetPath !== "string" || !path.isAbsolute(targetPath)))
+    throw new Error("导出目标路径必须是绝对路径");
+  const mime = m[1];
+  let job = exportUploads.get(uploadId);
+  if (!job && offset === 0) {
+    if (exportUploads.size >= 8) throw new Error("正在导出的图片过多，请稍后重试");
+    const dir = targetPath ? path.dirname(targetPath) : (downloadsDirs()[0] || path.join(os.homedir(), "Downloads"));
+    fs.mkdirSync(dir, { recursive: true });
+    const tmp = path.join(dir, ".seedream-" + randomUUID() + ".part");
+    job = { id: uploadId, sessionHash, fileName, mime, total: totalBytes, next: 0, targetPath,
+      dir, tmp, fd: fs.openSync(tmp, "wx+", 0o600) };
+    exportUploads.set(uploadId, job);
+  }
+  if (!job || job.sessionHash !== sessionHash || job.fileName !== fileName ||
+      job.mime !== mime || job.total !== totalBytes || job.next !== offset || job.targetPath !== targetPath)
+    throw new Error("图片传输已中断，请重新导出");
+  clearTimeout(job.timer);
+  try {
+    fs.writeFileSync(job.fd, buf);
+    job.next += buf.length;
+    if (job.next < totalBytes) {
+      job.timer = setTimeout(() => discardExport(job), 120000);
+      job.timer.unref();
+      return { saved: false, next: job.next };
+    }
+    return publishExport(job);
+  } finally {
+    if (job.next === totalBytes || job.next === offset) discardExport(job);
+  }
 }
 
 /** 「下载」目录里最新的图片（默认 12 张），按修改时间倒序。 */
@@ -1046,6 +1153,32 @@ function decodeDataUrl(dataUrl) {
   return { mime: `image/${m[1].toLowerCase()}`, buf: Buffer.from(m[2].replace(/\s/g, ""), "base64") };
 }
 
+// 备用生图工具只传本次产物，禁止猜测下载目录或请求远端 URL。
+export async function readGeneratedImage(input) {
+  const limit = 24 * 1024 * 1024;
+  const {sourcePath, dataUrl} = input ?? {};
+  if ((sourcePath != null) === (dataUrl != null)) throw Error("每张图片须提供 sourcePath 或 dataUrl，二选一");
+  let buf;
+  if (sourcePath != null) {
+    if (typeof sourcePath !== "string" || !path.isAbsolute(sourcePath) || /^[\\/]{2}/.test(sourcePath))
+      throw Error("请提供生成结果的本地绝对路径");
+    const stat = fs.statSync(sourcePath);
+    if (!stat.isFile() || stat.size > limit) throw Error("生成结果须为不超过 24 MB 的本地文件");
+    buf = fs.readFileSync(sourcePath);
+  } else {
+    if (typeof dataUrl !== "string" || dataUrl.length > limit * 4 / 3 + 128) throw Error("图片数据无效或过大");
+    buf = decodeDataUrl(dataUrl).buf;
+  }
+  if (!buf.length || buf.length > limit || !["image/png","image/jpeg","image/webp"].includes(sniffMime(buf)))
+    throw Error("生成结果须为非空的 PNG、JPEG 或 WebP，单张不超过 24 MB");
+  const image = sharpLib()(buf, {limitInputPixels:64000000, failOn:"error"});
+  const meta = await image.metadata();
+  if (!["png","jpeg","webp"].includes(meta.format) || (meta.pages || 1) > 1) throw Error("仅支持静态位图");
+  checkCanvas(meta.width,meta.height);
+  await image.resize(1,1).png().toBuffer();
+  return buf;
+}
+
 // ---- 图层视觉：影调调整（LUT + HSV）/ 混合模式 / 缩放旋转 ----
 // 前端用同一套算法渲染（见 app.js 的 layerLut/adjustmentsFilter），保证「所见即所得」。
 export const BLEND_MODES = [
@@ -1198,6 +1331,13 @@ export async function applyAdjustmentsToBuffer(sharp, buf, adj) {
  * 把图层渲染成「画布坐标系下的一张图」：先按 scaleX/scaleY 缩放、再烘焙影调、最后绕中心旋转。
  * 返回 buffer 与其在画布中的 left/top，供合成、裁剪、等比缩放共用。
  */
+function remapStackMask(img,sx,sy,dx,dy){
+  const mask=img.effects.mask;
+  if(!mask)return;
+  const map=([x,y])=>[x*sx+dx,y*sy+dy];
+  if(mask.points)mask.points=mask.points.map(map);
+  for(const stroke of mask.strokes||[]){stroke.points=stroke.points.map(map);stroke.size*=Math.sqrt(sx*sy);}
+}
 function maskSvg(mask,meta){
     const coords=p=>p.map(t=>t.join(",")).join(" ");
     const base=mask.points?'<polygon fill="white" fill-rule="evenodd" points="'+coords(mask.points)+'"/>':'<rect width="100%" height="100%" fill="white"/>';
@@ -1295,6 +1435,7 @@ export async function cropCanvasLayers(explicit, documentId, rect) {
   }
   const blank = () => ({ create: { width, height, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } });
   for (const l of layers) {
+    if(l.effects?.stackAdjustment){remapStackMask(reg.images[l.index],1,1,-x,-y);continue;}
     const file = layerFile(dir, l);
     // 先按变换与影调渲染成画布坐标系下的图，再与裁剪框求交；变换/影调随像素一起烘焙，随后清空。
     const rendered = await renderLayerBuffer(sharp, dir, l);
@@ -1319,7 +1460,7 @@ export async function cropCanvasLayers(explicit, documentId, rect) {
     if (!v.canvasSizes || typeof v.canvasSizes !== "object") v.canvasSizes = {};
     v.canvasSizes[doc.id] = { width, height };
     // 变换与影调已烘焙进像素，清空避免二次应用；混合模式仍用于图层间叠加。
-    for (const i of doc.layerIndexes) { delete reg.images[i].effects; delete v.offsets[i]; delete v.transforms[i]; delete v.adjustments[i]; }
+    for (const i of doc.layerIndexes) { if(!reg.images[i].effects?.stackAdjustment)delete reg.images[i].effects; delete v.offsets[i]; delete v.transforms[i]; delete v.adjustments[i]; }
   });
   writeRegistry(hash, reg);
   return { hash, width, height, cropped: layers.length, bakedEffects: true };
@@ -1350,6 +1491,7 @@ export async function resizeCanvas(explicit, documentId, { width, height, syncLa
     }
     for (const l of layers) {
       const file = layerFile(dir, l);
+      if(l.effects?.stackAdjustment){remapStackMask(reg.images[l.index],sx,sy,0,0);continue;}
       // 先把变换/影调烘焙成画布坐标系下的整图，再按画布比例整体缩放，保持构图比例。
       const rendered = await renderLayerBuffer(sharp, dir, l);
       if (!rendered) continue;
@@ -1370,7 +1512,7 @@ export async function resizeCanvas(explicit, documentId, { width, height, syncLa
     if (shouldScale) {
       v.offsets = { ...(v.offsets || {}), ...nextOffsets };
       // 变换与影调已烘焙进像素，清空避免二次应用。
-      for (const i of doc.layerIndexes) { delete reg.images[i].effects; delete v.transforms[i]; delete v.adjustments[i]; }
+      for (const i of doc.layerIndexes) { if(!reg.images[i].effects?.stackAdjustment)delete reg.images[i].effects; delete v.transforms[i]; delete v.adjustments[i]; }
     }
   });
   if (shouldScale) writeRegistry(hash, reg);
@@ -1472,6 +1614,15 @@ function rgbaToHex(c) {
  *  - "vector"（默认）：新层是 SVG 图层，内容先只在内存里（draft），Ctrl+S 才写 .svg
  *  - "bitmap"：旧行为，立刻落一张空白 PNG
  */
+const toneNames = {brightness:"亮度",contrast:"对比度",saturation:"饱和度",hue:"色相",levels:"色阶",curves:"曲线"};
+export function singleTone(input) {
+  const values=normalizeAdjustments(input);
+  const keys=Object.keys(values||{});
+  if(keys.length!==1 || !Object.hasOwn(toneNames,keys[0]) || Object.keys(input).length!==1)
+    throw Error("每个调整图层只能设置一种调色参数，请叠加多个调整图层");
+  return values;
+}
+
 export async function addLayer(explicit, options = {}) {
   const { hash, dir, reg } = readRegistry(explicit);
   if (!hash || !reg) throw new Error("会话或 images.json 不存在");
@@ -1481,10 +1632,17 @@ export async function addLayer(explicit, options = {}) {
   const doc = snap.documents.find((d) => d.id === wanted);
   if (!doc) throw new Error("没有可添加图层的标签页（先生成或导入一张图）");
 
+  const stack = options.stackAdjustment ? singleTone(options.stackAdjustment) : null;
+  if(stack && !doc.layerIndexes.includes(options.above)) throw Error("请选择调整图层下方的目标图层");
   const duplicating = options.source === "duplicate";
   const mode = options.mode === "bitmap" ? "bitmap" : "vector";
   let buf = null, svg = null, width, height, name, format = "png";
-  if(options.source==="image"){
+  if(stack){
+    // 透明底仅复用素材归档和版本管理，实际效果在合成时计算。
+    width=doc.width||512; height=doc.height||512;
+    name=toneNames[Object.keys(stack)[0]];
+    buf=await sharpLib()({create:{width,height,channels:4,background:{r:0,g:0,b:0,alpha:0}}}).png().toBuffer();
+  }else if(options.source==="image"){
     if(!!options.dataUrl===!!options.sourcePath)throw Error("请选择一张图片，或指定一个本地路径");
     const local=options.sourcePath?resolveImportPath(options.sourcePath):null;
     if(options.sourcePath&&!local)throw Error("找不到要导入的图片");
@@ -1542,13 +1700,26 @@ export async function addLayer(explicit, options = {}) {
     fileName, buf, width, height, group, name,
     tool:options.source==="image"?"import":undefined,format, draft: isDraft,
   });
+  if(stack){
+    reg.images[index].layer_name=name;
+    reg.images[index].effects={stackAdjustment:stack,mask:{enabled:true,invert:false,points:null}};
+  }else if(duplicating){
+    const source=reg.images[Number(options.fromIndex ?? doc.layerIndexes.at(-1))];
+    if(source.effects?.stackAdjustment)reg.images[index].effects=structuredClone(source.effects);
+    else if(source.effects?.brushBase)reg.images[index].effects={brushBase:structuredClone(source.effects.brushBase)};
+  }
   if(options.source==="image")reg.images[index].layer_name=name.slice(0,80);
   if (isDraft) draftFor(hash, true).set(index, svg);
   else fs.writeFileSync(path.join(dir, fileName), buf, { mode: 0o600 });
   writeRegistry(hash, reg);
 
   mutateView(hash, (v) => {
-    if (Array.isArray(v.order)) v.order.push(index);
+    if(stack){
+      const chain=doc.layerIndexes.slice();
+      chain.splice(chain.indexOf(options.above)+1,0,index);
+      v.order=snap.documents.flatMap(d=>d===doc?chain:d.layerIndexes);
+      v.canvasSizes[group.docId]={width,height};
+    }else if (Array.isArray(v.order)) v.order.push(index);
     // 单图升级成分层图后 doc id 变了，必须把活动标签页指过去，否则界面停在已消失的标签上。
     if (group.converted && v.canvasSizes[doc.id]) {
       v.canvasSizes[group.docId] = v.canvasSizes[doc.id];
@@ -1594,6 +1765,7 @@ export function deleteLayer(explicit, index) {
   const snap = readSessionState(hash, getView(hash), { inline: false });
   const doc = snap.documents.find((d) => d.layerIndexes.includes(i));
   if (!doc) throw new Error(`图层 ${i} 不在任何标签页里`);
+  if(!img.effects?.stackAdjustment && doc.layerCount>1 && !doc.layerIndexes.some(j=>j!==i&&!reg.images[j].effects?.stackAdjustment))throw Error("请保留至少一个内容图层");
   if (doc.layerCount <= 1) {
     throw new Error("这是该标签页唯一的图层；整页移除请用 close_bitmap_document");
   }
@@ -1622,7 +1794,7 @@ function pushPaintHistory(hash, item) {
  * 写入图层像素（画笔 / 图形 / 填充 / 渐变统一入口）。
  * 只接受 PNG data URL —— JPEG 会把透明区域压成黑底，落笔必然是 PNG。
  */
-export function writeLayerPixels(explicit, index, dataUrl) {
+export function writeLayerPixels(explicit, index, dataUrl, brushBase) {
   const { hash, dir, reg } = readRegistry(explicit);
   if (!hash || !reg) throw new Error("会话或 images.json 不存在");
   const i = Number(index);
@@ -1643,8 +1815,28 @@ export function writeLayerPixels(explicit, index, dataUrl) {
   const file = path.join(dir, fileName);
   let prev = null;
   try { prev = fs.readFileSync(file); } catch { prev = null; }
-  fs.writeFileSync(file, buf, { mode: 0o600 });
-  if (prev) pushPaintHistory(hash, { index: i, kind: "png", fileName, prev });
+  // 无笔迹底图与项目历史共用内容寻址存储，连续画笔操作只保存一次。
+  const priorBase=img.effects?.brushBase;
+  let nextBase=null;
+  if(brushBase==="keep"||(brushBase==="capture"&&priorBase)){
+    if(!priorBase||priorBase.width!==dim.width||priorBase.height!==dim.height)throw Error("笔迹底图已改变，请重新加载");
+    nextBase=priorBase;
+  }else if(brushBase!=null){
+    const clean=brushBase==="capture"?{mime:"image/png",buf:prev}:decodeDataUrl(brushBase);
+    if(!clean.buf)throw Error("无法取得画笔下的原图");
+    const size=pngSize(clean.buf);
+    if(clean.mime!=="image/png"||clean.buf.length>24*1024*1024||size?.width!==dim.width||size?.height!==dim.height)
+      throw Error("笔迹底图必须为同尺寸的 PNG，最大 24 MB");
+    const asset=createHash("sha256").update(clean.buf).digest("hex");
+    const target=path.join(path.dirname(seedreamRoot()),"seedream-projects","objects",asset);
+    fs.mkdirSync(path.dirname(target),{recursive:true});
+    if(!fs.existsSync(target))writeFileAtomic(target,clean.buf);
+    nextBase={asset,width:dim.width,height:dim.height,format:"bitmap",ext:".png"};
+  }
+  writeFileAtomic(file,buf);
+  if(nextBase)(img.effects??={}).brushBase=nextBase;
+  else if(img.effects)delete img.effects.brushBase;
+  if (prev) pushPaintHistory(hash, { index: i, kind: "png", fileName, prev, priorBase });
   img.size = buf.length;
   img.width = dim.width;
   img.height = dim.height;
@@ -1652,7 +1844,7 @@ export function writeLayerPixels(explicit, index, dataUrl) {
   img.updated_at = new Date().toISOString();
   writeRegistry(hash, reg);
   return {
-    hash, index: i, fileName, bytes: buf.length, width: dim.width, height: dim.height,
+    hash, index: i, fileName, bytes: buf.length, width: dim.width, height: dim.height, brushBase:nextBase,
     depth: (paintHistory.get(hash) || []).length,
   };
 }
@@ -1701,6 +1893,8 @@ export function undoLayerPaint(explicit) {
     const img = reg.images?.[index];
     if (img) {
       const dim = pngSize(prev);
+      if(item.priorBase)(img.effects??={}).brushBase=item.priorBase;
+      else if(img.effects)delete img.effects.brushBase;
       img.size = prev.length;
       if (dim) { img.width = dim.width; img.height = dim.height; }
       writeRegistry(hash, reg);
@@ -1844,6 +2038,94 @@ export function deleteVectorElement(explicit, index, elementId) {
   const { info, model } = loadEditableVector(explicit, index);
   const removed = removeElement(model, elementId);
   return commitVectorModel(info, model, { removed: describeElement(removed, -1) });
+}
+
+/** 删多个元素；返回剩余数量。 */
+export function deleteVectorElements(explicit, index, elementIds) {
+  const { info, model } = loadEditableVector(explicit, index);
+  const ids = new Set((elementIds || []).map(String));
+  if (!ids.size) throw new Error("elementIds 至少要一个");
+  const removed = model.elements.filter((e) => ids.has(e.id)).map((e) => describeElement(e, -1));
+  if (!removed.length) throw new Error("没有找到这些 elementId");
+  model.elements = model.elements.filter((e) => !ids.has(e.id));
+  return commitVectorModel(info, model, { removed, requested: [...ids] });
+}
+
+/** 批量变形：平移 (dx,dy) + 以 (ox,oy) 为中心的缩放 + 追加旋转角。 */
+export function transformVectorElements(explicit, index, args = {}) {
+  const { info, model } = loadEditableVector(explicit, index);
+  const ids = new Set((args.elementIds || []).map(String));
+  if (!ids.size) throw new Error("elementIds 至少要一个");
+  const chosen=model.elements.filter(e=>ids.has(e.id));
+  if(!chosen.length||chosen.length!==ids.size)throw Error("部分 SVG 元素已不存在，请重新选择");
+  const groups=new Set(chosen.map(e=>e.groupId).filter(Boolean));
+  const targets=model.elements.filter(e=>ids.has(e.id)||groups.has(e.groupId));
+  if(args.operation==="group"||args.operation==="ungroup"){
+    if(targets.length<2)throw Error("请至少选择两个 SVG 元素");
+    if(args.operation==="ungroup"&&(groups.size!==1||targets.some(el=>!el.groupId)))throw Error("请选择同一个组");
+    const groupId=args.operation==="group"?"g-"+randomUUID():null;
+    for(const el of targets){
+      if(groupId)el.groupId=groupId;
+      else delete el.groupId;
+    }
+    return commitVectorModel(info,model,{operation:args.operation,groupId,elementIds:targets.map(e=>e.id)});
+  }
+  if(args.operation&&args.operation!=="transform")throw Error("未知的 SVG 编组操作");
+  const dx = Number(args.dx) || 0, dy = Number(args.dy) || 0;
+  const sx = args.sx === undefined ? 1 : Number(args.sx);
+  const sy = args.sy === undefined ? 1 : Number(args.sy);
+  let ox=Number(args.ox)||0,oy=Number(args.oy)||0;
+  const rotation=Number(args.rotation)||0;
+  const oneGroup=groups.size===1 && targets.every(e=>e.groupId);
+  if(oneGroup && (args.ox===undefined||args.oy===undefined)){
+    const bounds=targets.map(el=>{
+      const b=elementBBox(el),c=elementCenter(el),r=(el.rot||0)*Math.PI/180;
+      if(!b)return null;
+      const w=(Math.abs(Math.cos(r))*b.width+Math.abs(Math.sin(r))*b.height)/2;
+      const h=(Math.abs(Math.sin(r))*b.width+Math.abs(Math.cos(r))*b.height)/2;
+      const x=c.x+(Number(el.tx)||0),y=c.y+(Number(el.ty)||0);
+      return {left:x-w,right:x+w,top:y-h,bottom:y+h};
+    }).filter(Boolean);
+    if(bounds.length){
+      if(args.ox===undefined)ox=(Math.min(...bounds.map(b=>b.left))+Math.max(...bounds.map(b=>b.right)))/2;
+      if(args.oy===undefined)oy=(Math.min(...bounds.map(b=>b.top))+Math.max(...bounds.map(b=>b.bottom)))/2;
+    }
+  }
+  if (!(sx > 0) || !(sy > 0)) throw new Error("sx / sy 必须大于 0");
+  const before = targets.map((e) => ({ id: e.id, bbox: elementBBox(e) }));
+  for (const el of targets) {
+    const tx=Number(el.tx)||0, ty=Number(el.ty)||0;
+    if (sx !== 1 || sy !== 1) scaleElementGeometry(el, sx, sy, ox-tx, oy-ty);
+    let mx=dx, my=dy;
+    if (rotation) {
+      if (oneGroup || (args.ox !== undefined && args.oy !== undefined)) {
+        const c=elementCenter(el), u=c.x+tx-ox, v=c.y+ty-oy, r=rotation*Math.PI/180;
+        mx+=u*(Math.cos(r)-1)-v*Math.sin(r);
+        my+=v*(Math.cos(r)-1)+u*Math.sin(r);
+      }
+      rotateElement(el, (Number(el.rot) || 0) + rotation);
+    }
+    if (mx || my) moveElement(el,mx,my);
+  }
+  return commitVectorModel(info, model, {
+    transformed: targets.map((e, i) => ({ ...describeElement(e, model.elements.indexOf(e)), before: before[i] })),
+  });
+}
+
+/** 多图形布尔：产物作为一个/多个 polygon 元素写回同层，原图形被移除。 */
+export function booleanVectorElements(explicit, index, elementIds, operation) {
+  const { info, model } = loadEditableVector(explicit, index);
+  const ids = new Set((elementIds || []).map(String));
+  const targets = model.elements.filter((e) => ids.has(e.id));
+  if (targets.length < 2) throw new Error("至少选中两个图形才能做布尔运算");
+  const specs = booleanCombine(targets, operation);
+  model.elements = model.elements.filter((e) => !ids.has(e.id));
+  const added = specs.map((spec) => {
+    const el = { ...spec, id: nextElementId(model), tx: 0, ty: 0 };
+    model.elements.push(el);
+    return describeElement(el, model.elements.length - 1);
+  });
+  return commitVectorModel(info, model, { added, removedIds: [...ids], operation });
 }
 
 /**
@@ -2071,15 +2353,42 @@ async function clipToCanvas(sharp, buf, left, top, W, H) {
 }
 
 /** 合成当前标签页可见图层（叠加顺序 + 变换 + 影调 + 混合模式 + 透明度），不落盘。 */
+async function toneComposite(sharp,buf,values,mask,opacity,width,height) {
+  const adjusted=await applyAdjustmentsToBuffer(sharp,buf,values);
+  const needsMask=mask?.enabled&&(mask.points||mask.strokes?.length);
+  if(!needsMask && mask?.enabled && mask.invert)return buf;
+  if(!needsMask && opacity===1)return adjusted;
+  const rgba=input=>sharp(input).toColourspace("srgb").ensureAlpha().raw().toBuffer();
+  const [before,after,alpha]=await Promise.all([rgba(buf),rgba(adjusted),
+    needsMask?sharp(maskSvg(mask,{width,height})).extractChannel(3).raw().toBuffer():null]);
+  for(let i=0;i<width*height;i++){
+    const weight=opacity*(alpha?(mask.invert?255-alpha[i]:alpha[i])/255:1);
+    for(let j=i*4;j<i*4+3;j++)before[j]=Math.round(before[j]+(after[j]-before[j])*weight);
+  }
+  return sharp(before,{raw:{width,height,channels:4}}).png().toBuffer();
+}
+
 async function compositeVisibleLayers(dir, snap, doc) {
   const visible = doc.layerIndexes.map(i=>snap.layers.find(l=>l.index===i)).filter(l=>l && l.visible!==false);
   if (!visible.length) return null;
   const sharp = sharpLib();
   const W = doc.width || 512, H = doc.height || 512;
   const composites = [];
+  async function flatten(){
+    const blank={create:{width:W,height:H,channels:4,background:{r:0,g:0,b:0,alpha:0}}};
+    try{return await sharp(blank).composite(composites).png().toBuffer();}
+    catch{return sharp(blank).composite(composites.map(({blend,...piece})=>blend==="dest-out"?{...piece,blend}:piece)).png().toBuffer();}
+  }
   let mergedFrom=0;
   for (const l of visible) {
     try {
+      if(l.effects?.stackAdjustment){
+        if(!composites.length || l.opacity===0)continue;
+        const lower=await flatten();
+        const result=await toneComposite(sharp,lower,l.effects.stackAdjustment,l.effects.mask,l.opacity??1,W,H);
+        composites.splice(0,composites.length,{input:result,left:0,top:0});
+        continue;
+      }
       const rendered = await renderLayerBuffer(sharp, dir, l);
       if (!rendered) throw new Error("无法读取图层像素");
       let buf = rendered.buffer;
@@ -2098,15 +2407,7 @@ async function compositeVisibleLayers(dir, snap, doc) {
     } catch (e) { throw new Error("合成图层失败 "+l.name+": "+e.message); }
   }
   if (!composites.length) return null;
-  let buffer;
-  try {
-    buffer = await sharp({ create: { width: W, height: H, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } })
-      .composite(composites).png().toBuffer();
-  } catch {
-    // 某些运行时的 libvips 不认全部混合名：退化为正常叠加，避免整张合并失败。
-    buffer = await sharp({ create: { width: W, height: H, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } })
-      .composite(composites.map(({ blend, ...rest }) => blend==="dest-out"?{...rest,blend}:rest)).png().toBuffer();
-  }
+  const buffer=await flatten();
   return { buffer, width: W, height: H, mergedFrom };
 }
 
@@ -2151,9 +2452,10 @@ export async function getImageRefs(explicit, opts = {}) {
   if (mode === "layer") {
     const one = pageLayers.find((l) => l.index === Number(opts.layerIndex));
     if (!one) throw new Error(`图层 index=${opts.layerIndex} 不属于该标签页`);
+    if(one.effects?.stackAdjustment)throw Error('独立调整图层没有单独的图像，请用 mode=merged 获取合成结果');
     picked = [one];
   } else if (mode === "layers") {
-    picked = pageLayers;
+    picked = pageLayers.filter(l=>!l.effects?.stackAdjustment);
   } else if (mode === "single") {
     picked = pageLayers.slice(0, 1);
   } else {
@@ -2276,6 +2578,7 @@ export async function replaceLayerImage(explicit, opts = {}) {
 
   const previous = String(info.file_name || "");
   info.previous_file_name = previous;
+  if(info.effects)delete info.effects.brushBase;
   info.file_name = fileName;
   info.path = file.replace(/\\/g, "/");
   info.relative_path = fileName;
@@ -2374,6 +2677,10 @@ export async function importPortableProject(sessionHash,file) {
     if(l.effects?.mask){
       effects.mask=importMask(l.effects.mask);
     }
+    if(l.effects?.stackAdjustment){
+      effects.stackAdjustment=singleTone(l.effects.stackAdjustment);
+      if(source.vector||effects.mask?.below||l.effects.original||l.effects.adjustments?.length)throw Error("调整图层数据无效");
+    }
     if(l.effects?.adjustments){
       if(!Array.isArray(l.effects.adjustments)||l.effects.adjustments.length>24) throw Error("调整层数据无效");
       for(const a of l.effects.adjustments){
@@ -2387,7 +2694,13 @@ export async function importPortableProject(sessionHash,file) {
       original=await decodeSource(l.effects.original);
       effects.original={asset:createHash("sha256").update(original.buf).digest("hex"),format:original.vector?"svg":"png",ext:original.ext,width:original.width,height:original.height};
     }
-    prepared.push({...source,original,effects:l.effects?effects:null,label:l.name.trim().slice(0,256)||"图层",layout:projectStyle(l)});
+    let brushBase;
+    if(l.effects?.brushBase){
+      brushBase=await decodeSource(l.effects.brushBase);
+      if(source.vector||effects.stackAdjustment||brushBase.mime!=="image/png"||brushBase.width!==source.width||brushBase.height!==source.height)throw Error("笔迹底图与内容图层不匹配");
+      effects.brushBase={format:"bitmap",asset:createHash("sha256").update(brushBase.buf).digest("hex"),ext:".png",width:source.width,height:source.height};
+    }
+    prepared.push({...source,original,brushBase,effects:l.effects?effects:null,label:l.name.trim().slice(0,256)||"图层",layout:projectStyle(l)});
   }
   const original=readRegistry(sessionHash);
   if (original.dir && fs.existsSync(path.join(original.dir,REGISTRY)) && !Array.isArray(original.reg?.images))
@@ -2400,11 +2713,12 @@ export async function importPortableProject(sessionHash,file) {
   const created=[];
   try {
     for (const [i,l] of prepared.entries()) {
-      if(l.original){
+      for(const key of ["original","brushBase"]){
+        if(!l[key])continue;
         const dir=path.join(path.dirname(seedreamRoot()),"seedream-projects","objects");
         fs.mkdirSync(dir,{recursive:true});
-        const asset=path.join(dir,l.effects.original.asset);
-        if(!fs.existsSync(asset)) writeFileAtomic(asset,l.original.buf);
+        const asset=path.join(dir,l.effects[key].asset);
+        if(!fs.existsSync(asset)) writeFileAtomic(asset,l[key].buf);
       }
       const fileName="project-"+randomUUID()+l.ext;
       const target=path.join(dir,fileName);

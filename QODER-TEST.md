@@ -1,24 +1,20 @@
 # 在 Qoder 中测试
 
-本压缩包包含已构建的两个 MCP 单文件，不包含依赖库目录。
+本压缩包包含两个已构建的 MCP 服务和 Windows、macOS 和 Linux 的 Sharp 运行依赖（x64 / ARM64，Linux 包含 glibc 和 musl）。
 
 ## 打开项目
 
-首次打开时核对无弹窗，再点击“打开文件夹”选择一个新文件夹，确认生成 seedream.project.json 和 .seedream。让 Agent 调用 bitmap_workspace 查询 current，确认 workingDirectory 与所选路径一致。切换目录后重开，核对标签页和图层。
+首次进入工作台时，点击“新建项目”并选择空文件夹，工作台会创建 seedream.project.json 和 .seedream。点击“打开项目”可选择已包含 seedream.project.json 的目录。让 Agent 调用 bitmap_workspace 查询 current，确认 workingDirectory 与所选路径一致。切换目录后重开，核对标签页和图层。
 
 ## 安装
 
-1. 将 ZIP 解压到 Qoder 的插件目录，确保 `mskit-seedream-5.9.2/.claude-plugin/plugin.json` 存在。
+1. 将 ZIP 解压到 Qoder 的插件目录，确保 `mskit-seedream-5.10.12/.claude-plugin/plugin.json` 存在。
 2. 在 Qoder 中重新加载插件，并确认两个 MCP 服务正常启动。
-3. 首次使用图片处理功能前，在解压后的插件目录安装运行期依赖：
+3. 保留压缩包内的 node-server/node_modules 目录。Sharp 按本机系统和架构自动加载，无需执行 npm install。macOS 和 Windows 可使用“浏览”选择文件夹，取消后保留当前项目。Linux 可直接输入项目的完整路径。
 
-   ```bash
-   cd node-server
-   npm ci --omit=dev
-   ```
+## 导出图片
 
-   Windows 也可以使用 `npm ci --omit=dev`（PowerShell / CMD / Git Bash 均可）。
-   需要 Node.js 20.19+ 或 22.12+。依赖只用于 `sharp` 图片处理，不参与 MCP 单文件加载。
+使用“导出图片”时，默认由位图服务分块接收并保存至系统下载目录。导出窗口显示传输进度，完成后底部状态栏显示实际保存路径。遇到重名时会自动加序号。
 
 ## MCP 入口
 
@@ -27,10 +23,10 @@
 
 ## 重新打包
 
-在仓库根目录执行：
+开发时请在独立副本安装开发依赖。重新打包需要 Node.js、tar，首次需联网读取锁文件指定的原生依赖。校验 SHA-512 后缓存到 releases/runtime-cache。在仓库根目录执行：
 
 ```bash
 node scripts/package.mjs
 ```
 
-产物默认写入 `releases/mskit-seedream-<version>.zip`。脚本会排除 `node_modules`、`dist-modules`、`vendor`、`.git`、`.workbuddy`、预览页与旧 ZIP。
+产物默认写入 `releases/mskit-seedream-<version>-universal.zip`。包含跨平台运行依赖、Konva、独立预览页、两个 MCP 服务和源码。

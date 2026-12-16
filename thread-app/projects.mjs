@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {createHash, randomUUID} from "node:crypto";
 import {maskStroke,seedreamRoot, readDocumentModel, readRegistry, writeRegistry, writeFileAtomic,
-  projectStyle, focusProject, mountRevision, restoreWorkspaceView, normalizeAdjustments} from "./store.mjs";
+  projectStyle, focusProject, mountRevision, restoreWorkspaceView, normalizeAdjustments, singleTone} from "./store.mjs";
 
 const digest=data=>createHash("sha256").update(data).digest("hex");
 const base=()=>path.join(path.dirname(seedreamRoot()),"seedream-projects");
@@ -189,6 +189,11 @@ export function editEffects(hash,args){
   if(!l||!doc||doc.id!==state.activeDocumentId) throw Error("请选择当前项目中的图层");
   const {dir,reg}=readRegistry(hash),img=reg.images[l.index];
   const fx=img.effects ||= {adjustments:[]};
+  if(fx.stackAdjustment){
+    if(l.locked)throw Error("请先解锁调整图层");
+    if(args.id||args.below||!["setAdjustmentLayer","mask","paintMask","invertMask","toggleMask","removeMask"].includes(args.action))throw Error("调整图层仅支持自身蒙版与参数");
+    l.width=doc.width;l.height=doc.height;
+  }
   const list=fx.adjustments ||= [];
   const item=list.find(a=>a.id===args.id);
   const maskOwner=args.id && ["mask","maskScope","paintMask","invertMask","toggleMask","removeMask"].includes(args.action)?item:fx;
@@ -234,6 +239,13 @@ export function editEffects(hash,args){
       else maskOwner.mask.enabled=!maskOwner.mask.enabled;
       break;
     case "removeMask": delete maskOwner.mask;break;
+    case "setAdjustmentLayer": {
+      if(!fx.stackAdjustment)throw Error("请选择独立调整图层");
+      const tone=singleTone(args.values);
+      if(Object.keys(tone)[0]!==Object.keys(fx.stackAdjustment)[0])throw Error("新增其他参数请叠加调整图层");
+      fx.stackAdjustment=tone;
+      break;
+    }
     case "adjust": {
       const values=normalizeAdjustments(args.values);
       if(values && (values.blur || values.sharpen)) throw Error("模糊与锐化请使用图层影调设置");
